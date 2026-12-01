@@ -576,7 +576,8 @@ def test_quota_snapshot_merges_model_state_fields(rot_q, monkeypatch, tmp_path):
     assert fake.status == 200
     snap = fake.last_json
     assert snap["quota_mode"] == "observe"
-    assert len(snap["cells"]) == len(accounts) * len(rot_q.QUOTA_MODELS) == 8
+    # 2026-12-01 旗舰接入：QUOTA_MODELS 扩至 7 列，断言随模型数动态变化
+    assert len(snap["cells"]) == len(accounts) * len(rot_q.QUOTA_MODELS) == 2 * 7 == 14
     by_key = {(c["account_name"], c["model_id"]): c for c in snap["cells"]}
     soft = by_key[("一号", "glm-5.3-flash")]
     assert soft["soft_cooldown_until"] > time.time()

@@ -945,6 +945,27 @@ def test_load_model_routes_no_env_keeps_defaults(rot, monkeypatch):
     assert routes == rot._DEFAULT_MODEL_ROUTES
 
 
+# ---- 2026-12-01 旗舰模型接入（攻坚组） ----
+FLAGSHIP_MODELS = ["deepseek-v4-pro", "kimi-k3-1", "glm-5.4"]
+
+
+@pytest.mark.parametrize("model_id", FLAGSHIP_MODELS)
+def test_flagship_model_in_whitelist_and_route_target(rot, monkeypatch, model_id):
+    """三个旗舰模型：id 在白名单内，且可作为 WB_MODEL_ROUTES 目标通过启动校验"""
+    assert model_id in rot.MODEL_WHITELIST
+    monkeypatch.setenv("WB_MODEL_ROUTES", json.dumps({"opus": model_id}))
+    routes = rot._load_model_routes()  # 不抛 RuntimeError 即通过校验
+    assert routes["opus"] == model_id
+
+
+def test_every_whitelisted_model_has_explicit_capability_entries(rot):
+    """完整性：白名单每个模型必须在 MAX_OUTPUT 与 CONTEXT_WINDOW_BY 有显式条目，
+    防止新模型走默认 1M 标注蒙混。"""
+    for model_id in rot.MODEL_WHITELIST:
+        assert model_id in rot.MODEL_MAX_OUTPUT, model_id
+        assert model_id in rot.MODEL_CONTEXT_WINDOW_BY, model_id
+
+
 # ---- 第一阶段·项2：网关稳定性增量（粘性 / 熔断 / 占用锁） ----
 
 @pytest.fixture(autouse=True)

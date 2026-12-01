@@ -73,13 +73,19 @@ def _require_auth(handler):
 
 
 # 模型白名单（可留空表示不限制）
-MODEL_WHITELIST = {"glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free"}
+# 2026-12-01 旗舰模型接入（攻坚组）：三个旗舰按产品配置官方 id 入列。
+# 注意 kimi-k3-1 的 name 为「Kimi-K3」，id 并非机械小写 kimi-k3（后者不存在）；
+# 另 kimi-k3.1-pro 是不同模型（name「Kimi-K3.1-Pro」），本批不接入。
+MODEL_WHITELIST = {"glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free",
+                   "deepseek-v4-pro", "kimi-k3-1", "glm-5.4"}
 
 # 支持图片输入的模型（实测：构造 64x64 PNG 走 image_url 请求，两者均能正确识别）。
 # /v1/models 必须显式声明，否则客户端按纯文本模型处理、直接禁用图片入口。
 # hy4free 取自 WorkBuddy 产品配置：supportsImages=True，故同样声明视觉能力。
 # hy4flash-free（Hy4 flash）产品配置 supportsImages=True，同入视觉集。
-VISION_MODELS = {"glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free"}
+# 三个新旗舰产品配置 supportsImages 均为 true，同入视觉集。
+VISION_MODELS = {"glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free",
+                 "deepseek-v4-pro", "kimi-k3-1", "glm-5.4"}
 
 # 上下文窗口与最大输出。/v1/models 显式返回，供 OpenAI 兼容客户端读取；
 # 拿不到这两个值的客户端会用自己的默认值（常见 1000k / 128k），
@@ -100,6 +106,10 @@ MODEL_MAX_OUTPUT = {
     "deepseek-v4.1-flash": 128000,
     "hy4free": 64000,
     "hy4flash-free": 64000,
+    # 2026-12-01 旗舰：均取 WorkBuddy 产品配置 maxOutputTokens 官方值
+    "deepseek-v4-pro": 128000,
+    "kimi-k3-1": 32000,
+    "glm-5.4": 32768,
 }
 # 按模型区分的上下文窗口（/v1/models 用，避免 hy4free 被错误标成 1M）
 MODEL_CONTEXT_WINDOW_BY = {
@@ -107,10 +117,18 @@ MODEL_CONTEXT_WINDOW_BY = {
     "hy4flash-free": 960000,
     "glm-5.3-flash": MODEL_CONTEXT_WINDOW,
     "deepseek-v4.1-flash": MODEL_CONTEXT_WINDOW,
+    # 2026-12-01 旗舰：产品配置 maxInputTokens=1000000、contextWindow.supportedLengths=[300k,600k,1M]
+    "deepseek-v4-pro": MODEL_CONTEXT_WINDOW,
+    "kimi-k3-1": MODEL_CONTEXT_WINDOW,
+    "glm-5.4": MODEL_CONTEXT_WINDOW,
 }
 MODEL_CONTEXT_LENGTHS_BY = {
     "hy4free": [300000, 600000, 960000],
     "hy4flash-free": [300000, 600000, 960000],
+    # 2026-12-01 旗舰：产品配置 contextWindow.supportedLengths 官方值
+    "deepseek-v4-pro": MODEL_CONTEXT_LENGTHS,
+    "kimi-k3-1": MODEL_CONTEXT_LENGTHS,
+    "glm-5.4": MODEL_CONTEXT_LENGTHS,
 }
 
 # 模型名标准化：官方 ID 大小写敏感，这里把常见写法归一到官方 ID
@@ -1008,7 +1026,9 @@ def health_status():
 
 
 # 面板矩阵固定列顺序（施工令第 7 条）；与 MODEL_WHITELIST 内容一致
-QUOTA_MODELS = ["glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free"]
+# 2026-12-01 旗舰接入：随白名单扩展到 7 列（9 账号 × 7 = 63 cells）。
+QUOTA_MODELS = ["glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free",
+                "deepseek-v4-pro", "kimi-k3-1", "glm-5.4"]
 
 
 def quota_snapshot_status():
