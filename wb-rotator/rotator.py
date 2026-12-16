@@ -80,15 +80,14 @@ def _require_auth(handler):
 # 「已更新至 V4.1-Flash-1214 最新版，支持1M上下文窗口，原生多模态」；
 # 产品配置 id 与 maxInputTokens/maxOutputTokens/contextWindow/supportsImages
 # 等参数均未变，下述能力表数值无需调整，仅此备注版本对照。
-MODEL_WHITELIST = {"glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free",
+MODEL_WHITELIST = {"glm-5.3-flash", "deepseek-v4.1-flash", "hy4flash-free",
                    "deepseek-v4-pro", "kimi-k3-1", "glm-5.4"}
 
 # 支持图片输入的模型（实测：构造 64x64 PNG 走 image_url 请求，两者均能正确识别）。
 # /v1/models 必须显式声明，否则客户端按纯文本模型处理、直接禁用图片入口。
-# hy4free 取自 WorkBuddy 产品配置：supportsImages=True，故同样声明视觉能力。
 # hy4flash-free（Hy4 flash）产品配置 supportsImages=True，同入视觉集。
 # 三个新旗舰产品配置 supportsImages 均为 true，同入视觉集。
-VISION_MODELS = {"glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free",
+VISION_MODELS = {"glm-5.3-flash", "deepseek-v4.1-flash", "hy4flash-free",
                  "deepseek-v4-pro", "kimi-k3-1", "glm-5.4"}
 
 # 上下文窗口与最大输出。/v1/models 显式返回，供 OpenAI 兼容客户端读取；
@@ -98,8 +97,6 @@ VISION_MODELS = {"glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-fr
 # 上下文选择器读的是本地 models.json 的 contextWindow 字段，不是这里的接口。
 # 实测经 copilot.tencent.com/v2 入口：glm-5.3-flash 最大 prompt 629k、
 # deepseek-v4.1-flash 最大 381k，均正常返回，与官方标称 1M 相符。
-# hy4free 取自产品配置：contextWindow={300000,600000,960000}、
-# maxInputTokens=960000、maxOutputTokens=64000（免费档上下文比旗舰档小）。
 # hy4flash-free（Hy4 flash）取自产品配置：contextWindow={300000,600000,960000}、
 # maxInputTokens=960000、maxOutputTokens=64000、credits=x0.00（免费档）、
 # supportsImages/ToolCall/Reasoning=True、onlyReasoning=True（纯推理，思考不可关）。
@@ -108,16 +105,14 @@ MODEL_CONTEXT_LENGTHS = [300000, 600000, 1000000]
 MODEL_MAX_OUTPUT = {
     "glm-5.3-flash": 131072,
     "deepseek-v4.1-flash": 128000,
-    "hy4free": 64000,
     "hy4flash-free": 64000,
     # 2026-12-01 旗舰：均取 WorkBuddy 产品配置 maxOutputTokens 官方值
     "deepseek-v4-pro": 128000,
     "kimi-k3-1": 32000,
     "glm-5.4": 32768,
 }
-# 按模型区分的上下文窗口（/v1/models 用，避免 hy4free 被错误标成 1M）
+# 按模型区分的上下文窗口（/v1/models 用，避免 hy4flash-free 被错误标成 1M）
 MODEL_CONTEXT_WINDOW_BY = {
-    "hy4free": 960000,
     "hy4flash-free": 960000,
     "glm-5.3-flash": MODEL_CONTEXT_WINDOW,
     "deepseek-v4.1-flash": MODEL_CONTEXT_WINDOW,
@@ -127,7 +122,6 @@ MODEL_CONTEXT_WINDOW_BY = {
     "glm-5.4": MODEL_CONTEXT_WINDOW,
 }
 MODEL_CONTEXT_LENGTHS_BY = {
-    "hy4free": [300000, 600000, 960000],
     "hy4flash-free": [300000, 600000, 960000],
     # 2026-12-01 旗舰：产品配置 contextWindow.supportedLengths 官方值
     "deepseek-v4-pro": MODEL_CONTEXT_LENGTHS,
@@ -140,10 +134,6 @@ MODEL_ALIAS = {
     "glm-5.3-flash": "glm-5.3-flash",
     "deepseek-v4.1-flash": "deepseek-v4.1-flash",
     "deepseek-v4.1": "deepseek-v4.1-flash",
-    # hy4 免费档（WorkBuddy 官方模型 id 大小写敏感，归一到 hy4free）
-    "hy4free": "hy4free",
-    "hy4-free": "hy4free",
-    "hy4-free-trial-202611": "hy4free",
     # Hy4 flash：官方 id=hy4flash-free（产品配置 isDefault=true，免费档）；
     # 官方 aliases 含 hy4flash-dev，这里另收 hy4flash/hy4-flash 常见写法。
     "hy4flash-free": "hy4flash-free",
@@ -155,7 +145,7 @@ MODEL_ALIAS = {
 # 模型路由：客户端协议的档位名 → 上游模型。Claude Code / Codex 等客户端发来的是
 # 自己的默认模型名（claude-opus-* / claude-sonnet-* / claude-haiku-* 或档位词），
 # 网关侧改写到上游模型，客户端零配置。精确键优先，其次按档位子串匹配。
-# 可用环境变量 WB_MODEL_ROUTES（JSON 对象）覆盖/增补，例如 {"opus":"hy4free"}。
+# 可用环境变量 WB_MODEL_ROUTES（JSON 对象）覆盖/增补，例如 {"opus":"hy4flash-free"}。
 _DEFAULT_MODEL_ROUTES = {
     "opus": "glm-5.3-flash",
     "sonnet": "glm-5.3-flash",
@@ -237,7 +227,7 @@ except Exception as _qe_import_exc:  # 引擎文件缺失时降级旁路，不�
     sys.stderr.write("[rotator] 额度引擎导入失败，已旁路: %s\n" % _qe_import_exc)
 
 # 仓库白名单中的免费模型（产品配置 credits=0；限额未知，不伪造）
-FREE_MODELS = ("hy4free", "hy4flash-free")
+FREE_MODELS = ("hy4flash-free",)
 
 _quota_engine = None
 _quota_init_lock = threading.Lock()
@@ -1030,8 +1020,8 @@ def health_status():
 
 
 # 面板矩阵固定列顺序（施工令第 7 条）；与 MODEL_WHITELIST 内容一致
-# 2026-12-01 旗舰接入：随白名单扩展到 7 列（9 账号 × 7 = 63 cells）。
-QUOTA_MODELS = ["glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free",
+# 2026-12-16 删除 hy4free（已不在产品配置）：6 列（9 账号 × 6 = 54 cells）。
+QUOTA_MODELS = ["glm-5.3-flash", "deepseek-v4.1-flash", "hy4flash-free",
                 "deepseek-v4-pro", "kimi-k3-1", "glm-5.4"]
 
 
@@ -1912,7 +1902,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             models = []
             for m in sorted(MODEL_WHITELIST):
                 vision = m in VISION_MODELS
-                # 每个模型用各自的上下文窗口，hy4free 与旗舰两档不同
+                # 每个模型用各自的上下文窗口，hy4flash-free 与旗舰两档不同
                 ctx_len = MODEL_CONTEXT_WINDOW_BY.get(m, MODEL_CONTEXT_WINDOW)
                 ctx_opts = MODEL_CONTEXT_LENGTHS_BY.get(m, MODEL_CONTEXT_LENGTHS)
                 models.append({
@@ -2092,7 +2082,7 @@ def _handle(self, req_body):
     routed = route_model(model_l)
     if routed:
         model_l = routed.lower()
-    # 先归一别名：白名单判定必须在归一之后，否则 hy4-free-trial-202611 这类
+    # 先归一别名：白名单判定必须在归一之后，否则 hy4flash 这类
     # 带连字符的别名会在归一前就被 400 拒掉，别名表形同虚设。
     model_norm = MODEL_ALIAS.get(model_l, model_l)
     # P1 记账上下文：本次请求的模型与计时起点

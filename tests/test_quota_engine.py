@@ -102,7 +102,7 @@ class TestQuotaEngine(unittest.TestCase):
     def test_free_model_ignores_zero_credits_but_obeys_95_percent_limit(self) -> None:
         """免费模型在账号积分为 0 时依然可用，但在达到自身 95% 日限额前照常自动切号。"""
         self.engine.upsert_limit(
-            "hy4free",
+            "hy4flash-free",
             requires_credits=False,
             daily_request_limit=10,
             safe_percent=95.0,
@@ -127,13 +127,13 @@ class TestQuotaEngine(unittest.TestCase):
 
         # 免费模型不看积分，前 9 次（floor(10*0.95)=9）正常使用 acc_zero
         for _ in range(9):
-            free_res = self.engine.select_and_reserve(accounts, "hy4free")
+            free_res = self.engine.select_and_reserve(accounts, "hy4flash-free")
             self.assertIsNotNone(free_res.reservation)
             self.assertEqual(free_res.reservation.account_name, "acc_zero")
             self.engine.commit(free_res.reservation)
 
         # 第 10 次达到 95% 阈值，自动切到 acc_rich
-        free_res10 = self.engine.select_and_reserve(accounts, "hy4free")
+        free_res10 = self.engine.select_and_reserve(accounts, "hy4flash-free")
         self.assertIsNotNone(free_res10.reservation)
         self.assertEqual(free_res10.reservation.account_name, "acc_rich")
         self.assertEqual(free_res10.skip_reasons["acc_zero"], "request_threshold_reached")
@@ -481,9 +481,9 @@ def test_free_model_allows_zero_credits_paid_model_skips(rot_q, monkeypatch, tmp
     eng = _reset(rot_q, monkeypatch, db, mode="enforce")
     accounts = [{"name": "零号", "refresh_token": "rt", "priority": 1,
                  "last_credits": 0}]
-    free = _run(rot_q, monkeypatch, accounts, "hy4free")
+    free = _run(rot_q, monkeypatch, accounts, "hy4flash-free")
     assert free.status == 200
-    assert _usage_row(db, "零号", "hy4free")["success_count"] == 1
+    assert _usage_row(db, "零号", "hy4flash-free")["success_count"] == 1
 
     paid = _run(rot_q, monkeypatch, accounts, "glm-5.3-flash")
     assert paid.status == 503
@@ -576,8 +576,8 @@ def test_quota_snapshot_merges_model_state_fields(rot_q, monkeypatch, tmp_path):
     assert fake.status == 200
     snap = fake.last_json
     assert snap["quota_mode"] == "observe"
-    # 2026-12-01 旗舰接入：QUOTA_MODELS 扩至 7 列，断言随模型数动态变化
-    assert len(snap["cells"]) == len(accounts) * len(rot_q.QUOTA_MODELS) == 2 * 7 == 14
+    # 2026-12-01 旗舰接入：QUOTA_MODELS 为 6 列，断言随模型数动态变化
+    assert len(snap["cells"]) == len(accounts) * len(rot_q.QUOTA_MODELS) == 2 * 6 == 12
     by_key = {(c["account_name"], c["model_id"]): c for c in snap["cells"]}
     soft = by_key[("一号", "glm-5.3-flash")]
     assert soft["soft_cooldown_until"] > time.time()
@@ -586,7 +586,7 @@ def test_quota_snapshot_merges_model_state_fields(rot_q, monkeypatch, tmp_path):
     assert hard["exhausted_today"] is True
     assert hard["soft_cooldown_until"] is None
     # 未配置 model_state 的模型格不受影响
-    assert by_key[("一号", "hy4free")]["exhausted_today"] is False
+    assert by_key[("一号", "hy4flash-free")]["exhausted_today"] is False
 
 
 if __name__ == "__main__":

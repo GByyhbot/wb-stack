@@ -639,7 +639,7 @@ def test_gateway_info_and_growth_setting(mgr):
     assert info["routes"]["haiku"] == "deepseek-v4.1-flash"
     # 2026-12-16 模型对照对齐 WorkBuddy：面板模型清单与网关同一份 7 模型
     assert info["models"] == [
-        "glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free",
+        "glm-5.3-flash", "deepseek-v4.1-flash", "hy4flash-free",
         "deepseek-v4-pro", "kimi-k3-1", "glm-5.4",
     ]
     main.api_set_settings(main.SettingsIn(growth_enabled="0"))
@@ -864,9 +864,9 @@ def test_responses_sse_function_call_stream(rot):
 def test_route_model_env_override_and_fallback(rot, monkeypatch):
     """WB_MODEL_ROUTES 环境变量覆盖/增补路由；未命中档位回退保持原名"""
     monkeypatch.setenv("WB_MODEL_ROUTES",
-                       '{"opus": "hy4free", "gpt": "deepseek-v4.1-flash"}')
+                       '{"opus": "hy4flash-free", "gpt": "deepseek-v4.1-flash"}')
     routes = rot._load_model_routes()
-    assert routes["opus"] == "hy4free"                 # 覆盖默认
+    assert routes["opus"] == "hy4flash-free"          # 覆盖默认
     assert routes["gpt"] == "deepseek-v4.1-flash"      # 增补新键
     assert routes["sonnet"] == "glm-5.3-flash"         # 未覆盖者保留默认
     # 回退：普通模型名与空值不命中任何档位，route_model 返回 None（保持原名）
@@ -935,9 +935,9 @@ def test_load_model_routes_target_outside_whitelist_fail_fast(rot, monkeypatch):
 def test_load_model_routes_valid_config_passes(rot, monkeypatch):
     """合法配置（覆盖+增补+默认保留）正常加载，不触发校验异常"""
     monkeypatch.setenv("WB_MODEL_ROUTES",
-                       '{"opus": "hy4free", "gpt": "glm-5.3-flash"}')
+                       '{"opus": "hy4flash-free", "gpt": "glm-5.3-flash"}')
     routes = rot._load_model_routes()
-    assert routes["opus"] == "hy4free"
+    assert routes["opus"] == "hy4flash-free"
     assert routes["gpt"] == "glm-5.3-flash"
     assert routes["sonnet"] == "glm-5.3-flash"   # 未覆盖者保留默认
     assert routes["haiku"] == "deepseek-v4.1-flash"
@@ -1393,7 +1393,7 @@ def test_model_quota_events_endpoint_shape(mgr):
         [
             ("一号", "glm-5.3-flash", "upstream_exhaust_response", 429, "http_429",
              30, None, '{"Retry-After":"30"}', '{"error":"rate_limit"}', "2026-11-24 10:00:00"),
-            ("二号", "hy4free", "would_skip", None, "request_threshold_reached",
+            ("二号", "hy4flash-free", "would_skip", None, "request_threshold_reached",
              None, None, None, None, "2026-11-24 11:00:00"),
             ("三号", "deepseek-v4.1-flash", "upstream_exhaust_response", 402, "http_402",
              None, None, '{"x":"y"}', "body", "2026-11-24 12:00:00"),

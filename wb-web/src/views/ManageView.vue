@@ -432,7 +432,7 @@ onMounted(() => {
           </div>
           <p class="mt-3 text-[11px] text-[var(--text-muted)]">
             路由可用网关环境变量 <span class="mono">WB_MODEL_ROUTES</span>（JSON）覆盖，如
-            <span class="mono">{"opus":"hy4free"}</span>；上游模型：<span class="mono">{{ gatewayModels }}</span>
+            <span class="mono">{"opus":"hy4flash-free"}</span>；上游模型：<span class="mono">{{ gatewayModels }}</span>
           </p>
         </div>
       </div>

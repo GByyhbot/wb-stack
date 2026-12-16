@@ -23,13 +23,12 @@
 
 ## 模型对照（2026-12-16 对齐 WorkBuddy）
 
-网关 `/v1/models` 与管理面板 `/api/gateway-info` 同表返回以下 7 个模型。上游官方 id 大小写敏感，参数取自 WorkBuddy 产品配置：
+网关 `/v1/models` 与管理面板 `/api/gateway-info` 同表返回以下 6 个模型。上游官方 id 大小写敏感，参数取自 WorkBuddy 产品配置：
 
 | WorkBuddy 显示名 | 模型 id | 输入上下文 | 最大输出 | 视觉 | 备注 |
 |---|---|---|---|---|---|
 | GLM-5.3-Flash | `glm-5.3-flash` | 1M（300k/600k/1M） | 131072 | 支持 | 默认路由 opus/sonnet 目标 |
 | DeepSeek-V4.1-Flash | `deepseek-v4.1-flash` | 1M（300k/600k/1M） | 128000 | 支持 | **已更新至 V4.1-Flash-1214**（12-16 仅展示描述更新，参数未变）；默认 haiku 目标 |
-| Hy4（免费档） | `hy4free` | 960k（300k/600k/960k） | 64000 | 支持 | 历史免费档 id，现行产品配置已不列出，保留兼容；不参与付费额度 |
 | Hy4 flash（免费档） | `hy4flash-free` | 960k（300k/600k/960k） | 64000 | 支持 | 现行免费档（isDefault），不参与付费额度 |
 | DeepSeek-V4-Pro | `deepseek-v4-pro` | 1M（300k/600k/1M） | 128000 | 支持 | 旗舰模型 |
 | Kimi-K3 | `kimi-k3-1` | 1M（300k/600k/1M） | 32000 | 支持 | 官方 id 为 `kimi-k3-1`（非 `kimi-k3`） |
