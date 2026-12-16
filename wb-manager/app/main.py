@@ -649,6 +649,13 @@ _DEFAULT_MODEL_ROUTES = {
     "sonnet": "glm-5.3-flash",
     "haiku": "deepseek-v4.1-flash",
 }
+# 与 wb-rotator 的 QUOTA_MODELS / MODEL_WHITELIST 同一份 7 模型清单
+# （2026-12-16 对齐 WorkBuddy：旗舰三模型已接入；deepseek-v4.1-flash 上游
+#  版本标签更新为 V4.1-Flash-1214，参数未变）。
+_GATEWAY_MODELS = [
+    "glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free",
+    "deepseek-v4-pro", "kimi-k3-1", "glm-5.4",
+]
 
 
 @app.get("/api/gateway-info")
@@ -676,7 +683,7 @@ def api_gateway_info():
              "clients": "全部"},
         ],
         "routes": routes,
-        "models": ["glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free"],
+        "models": list(_GATEWAY_MODELS),
     }
 
 

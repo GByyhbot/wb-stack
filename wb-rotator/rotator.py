@@ -76,6 +76,10 @@ def _require_auth(handler):
 # 2026-12-01 旗舰模型接入（攻坚组）：三个旗舰按产品配置官方 id 入列。
 # 注意 kimi-k3-1 的 name 为「Kimi-K3」，id 并非机械小写 kimi-k3（后者不存在）；
 # 另 kimi-k3.1-pro 是不同模型（name「Kimi-K3.1-Pro」），本批不接入。
+# 2026-12-16 WorkBuddy 模型更新对拍：deepseek-v4.1-flash 展示描述更新为
+# 「已更新至 V4.1-Flash-1214 最新版，支持1M上下文窗口，原生多模态」；
+# 产品配置 id 与 maxInputTokens/maxOutputTokens/contextWindow/supportsImages
+# 等参数均未变，下述能力表数值无需调整，仅此备注版本对照。
 MODEL_WHITELIST = {"glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free",
                    "deepseek-v4-pro", "kimi-k3-1", "glm-5.4"}
 

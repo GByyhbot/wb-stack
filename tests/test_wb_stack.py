@@ -637,6 +637,11 @@ def test_gateway_info_and_growth_setting(mgr):
     assert {"/v1/chat/completions", "/v1/messages", "/v1/responses"} <= paths
     assert info["routes"]["opus"] == "glm-5.3-flash"
     assert info["routes"]["haiku"] == "deepseek-v4.1-flash"
+    # 2026-12-16 模型对照对齐 WorkBuddy：面板模型清单与网关同一份 7 模型
+    assert info["models"] == [
+        "glm-5.3-flash", "deepseek-v4.1-flash", "hy4free", "hy4flash-free",
+        "deepseek-v4-pro", "kimi-k3-1", "glm-5.4",
+    ]
     main.api_set_settings(main.SettingsIn(growth_enabled="0"))
     assert db.get_settings()["growth_enabled"] == "0"
     main.api_set_settings(main.SettingsIn(growth_enabled="1"))

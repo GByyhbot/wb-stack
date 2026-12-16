@@ -49,6 +49,9 @@ const models = computed(
       'deepseek-v4.1-flash',
       'hy4free',
       'hy4flash-free',
+      'deepseek-v4-pro',
+      'kimi-k3-1',
+      'glm-5.4',
     ],
 )
 

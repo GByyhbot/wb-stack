@@ -21,6 +21,22 @@
 - **刷新失败分类**：上游明确拒绝（令牌失效）才把账号标记耗尽；网络抖动只跳过本次请求，不误下线健康账号。
 - **告警**：账号令牌异常、积分 3 天内到期、可用积分占比低于阈值，经企业微信群机器人推送（均带每日去重）。
 
+## 模型对照（2026-12-16 对齐 WorkBuddy）
+
+网关 `/v1/models` 与管理面板 `/api/gateway-info` 同表返回以下 7 个模型。上游官方 id 大小写敏感，参数取自 WorkBuddy 产品配置：
+
+| WorkBuddy 显示名 | 模型 id | 输入上下文 | 最大输出 | 视觉 | 备注 |
+|---|---|---|---|---|---|
+| GLM-5.3-Flash | `glm-5.3-flash` | 1M（300k/600k/1M） | 131072 | 支持 | 默认路由 opus/sonnet 目标 |
+| DeepSeek-V4.1-Flash | `deepseek-v4.1-flash` | 1M（300k/600k/1M） | 128000 | 支持 | **已更新至 V4.1-Flash-1214**（12-16 仅展示描述更新，参数未变）；默认 haiku 目标 |
+| Hy4（免费档） | `hy4free` | 960k（300k/600k/960k） | 64000 | 支持 | 历史免费档 id，现行产品配置已不列出，保留兼容；不参与付费额度 |
+| Hy4 flash（免费档） | `hy4flash-free` | 960k（300k/600k/960k） | 64000 | 支持 | 现行免费档（isDefault），不参与付费额度 |
+| DeepSeek-V4-Pro | `deepseek-v4-pro` | 1M（300k/600k/1M） | 128000 | 支持 | 旗舰模型 |
+| Kimi-K3 | `kimi-k3-1` | 1M（300k/600k/1M） | 32000 | 支持 | 官方 id 为 `kimi-k3-1`（非 `kimi-k3`） |
+| GLM-5.4 | `glm-5.4` | 1M（300k/600k/1M） | 32768 | 支持 | 旗舰模型 |
+
+> 对照口径：WorkBuddy 客户端自定义模型清单 `models.json`、`wb-rotator/rotator.py` 能力表、`wb-manager` `/api/gateway-info`、`wb-web` 额度页兜底列表四处一致；`wb-manager/static/index.html` 为只读冻结旧版，不再同步。
+
 ## 访问与鉴权
 
 - 面板：HTTP Basic（账号固定 `wbadmin`，密码见部署 `.env` 的 `MANAGER_PASSWORD`）。
