@@ -1302,6 +1302,18 @@ def test_rotator_health_endpoint_route(rot, monkeypatch):
     assert "data" not in fake.last_json  # 不再是模型列表形状
 
 
+def test_rotator_models_route_ignores_query_string(rot, monkeypatch):
+    """DSH Go 等客户端会 GET /v1/models?limit=1000；查询串不得让路由 404"""
+    monkeypatch.setattr(rot, "AUTH_KEY", "")
+    fake = _FakeHandler()
+    fake.headers = {}
+    fake.path = "/v1/models?limit=1000"
+    fake._pool_status = lambda: []
+    rot.ProxyHandler.do_GET(fake)
+    assert fake.status == 200
+    assert {m["id"] for m in fake.last_json["data"]} == rot.MODEL_WHITELIST
+
+
 def test_manager_health_endpoint(mgr):
     """manager /api/health 独立健康端点：DB 概况 + 账号池 + 调度器"""
     main = mgr["main"]

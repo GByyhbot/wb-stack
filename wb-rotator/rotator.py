@@ -1890,15 +1890,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not _require_auth(self):
             return
-        if self.path == "/health":
+        # 客户端可能带查询串（DSH Go: GET /v1/models?limit=1000），路由只比较路径部分
+        route_path = urllib.parse.urlsplit(self.path).path
+        if route_path == "/health":
             # 批次4：独立健康状态（不再与 /v1/models 共用响应体）
             self._json(200, health_status())
             return
-        if self.path == "/quota/snapshot":
+        if route_path == "/quota/snapshot":
             # 二期第 2 批：只读额度快照（引擎关闭也返回 200 + 空 cells）
             self._json(200, quota_snapshot_status())
             return
-        if self.path == "/v1/models":
+        if route_path == "/v1/models":
             models = []
             for m in sorted(MODEL_WHITELIST):
                 vision = m in VISION_MODELS
