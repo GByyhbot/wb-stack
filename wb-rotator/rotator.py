@@ -29,6 +29,7 @@ WorkBuddy 本机多账号自动轮换代理 (wb-rotator)
 """
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -59,14 +60,30 @@ BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
 # 未设置时不启用，保持原有局域网直连行为。
 AUTH_KEY = os.environ.get("WB_ROTATOR_KEY", "")
 
+# 入站请求体上限（对标社区项目 OOM 护栏）：默认 64 MiB，允许 8–512 MiB。
+# 一次几百 MB 的上传会让网关连同伴生 manager 一起 OOM；超限先排空有限字节再回 413，
+# 避免直接关连接导致客户端只看到 connection reset。
+def _load_max_payload_bytes():
+    try:
+        v = int(os.environ.get("WB_MAX_PAYLOAD_BYTES", "67108864"))
+    except ValueError:
+        v = 67108864
+    return max(8 * 1024 * 1024, min(512 * 1024 * 1024, v))
+
+
+MAX_PAYLOAD_BYTES = _load_max_payload_bytes()
+
 
 def _require_auth(handler):
     if not AUTH_KEY:
         return True
-    if handler.headers.get("Authorization", "") == "Bearer " + AUTH_KEY:
+    # 常量时间比较，避免按字节提前退出泄露密钥前缀
+    got = handler.headers.get("Authorization", "")
+    if got.startswith("Bearer ") and hmac.compare_digest(got[7:], AUTH_KEY):
         return True
     # Anthropic 客户端（Claude Code 的 ANTHROPIC_API_KEY 模式）走 x-api-key 头
-    if handler.headers.get("x-api-key", "") == AUTH_KEY:
+    got_x = handler.headers.get("x-api-key", "")
+    if got_x and hmac.compare_digest(got_x, AUTH_KEY):
         return True
     handler._json(401, {"error": {"message": "unauthorized"}})
     return False
@@ -205,6 +222,110 @@ def route_model(model_l):
 # 额度耗尽的错误特征
 EXHAUST_HTTP_CODES = {402, 429}
 EXHAUST_KEYWORDS = ("credit", "insufficient", "quota", "余额", "额度", "耗尽", "用尽")
+
+# 上游风控码（对标社区 11140 连坐保护 / 11-128 排障口径）
+# 11128: Illegal API invocation from an unapproved channel —— 渠道指纹校验，非额度/账号问题
+# 11140: 账号存在异常行为，已被限制使用 —— 账号级风控，就地停手不换号
+RISK_CODE_CHANNEL = 11128
+RISK_CODE_ACCOUNT = 11140
+RESTRICTION_WINDOW_SECONDS = 900
+try:
+    RESTRICTION_HOLD_SECONDS = max(0, int(os.environ.get(
+        "WB_UPSTREAM_RESTRICTION_HOLD_SECONDS", "1800")))
+except ValueError:
+    RESTRICTION_HOLD_SECONDS = 1800
+_restriction_events = []   # [(ts, account_name)]，仅内存
+_restriction_hold_until = 0.0
+
+
+def extract_error_code(body_text):
+    """从上游错误体提取数字 code（兼容 JSON 嵌套字符串 / 纯文本形态）"""
+    if not body_text:
+        return None
+    if isinstance(body_text, (bytes, bytearray)):
+        body_text = body_text.decode("utf-8", "replace")
+    s = str(body_text)
+    try:
+        obj = json.loads(s)
+        # 常见形态：{"error":{"message":"{\"code\":11128,...}"}} 或 {"code":11128}
+        for _ in range(3):
+            if isinstance(obj, dict):
+                if isinstance(obj.get("code"), int):
+                    return obj["code"]
+                msg = obj.get("message") or obj.get("error") or obj.get("msg")
+                if isinstance(msg, dict):
+                    obj = msg
+                    continue
+                if isinstance(msg, str):
+                    inner = re.search(r'"code"\s*:\s*(\d+)', msg)
+                    if inner:
+                        return int(inner.group(1))
+                    obj = msg
+                    continue
+            if isinstance(obj, str):
+                inner = re.search(r'"code"\s*:\s*(\d+)', obj)
+                if inner:
+                    return int(inner.group(1))
+            break
+    except (ValueError, TypeError):
+        pass
+    m = re.search(r'"code"\s*:\s*(\d+)|\bcode\s*[:=]\s*(\d+)', s)
+    if m:
+        return int(m.group(1) or m.group(2))
+    return None
+
+
+def classify_upstream_risk(code, body_text):
+    """识别上游风控码，返回 (类别, 可行动提示)；非风控返回 (None, None)"""
+    c = code if isinstance(code, int) else extract_error_code(body_text)
+    if c == RISK_CODE_CHANNEL:
+        return ("channel", "上游渠道指纹校验未通过（code 11128），"
+                "非额度或账号健康问题；换号重试无效，请检查客户端 system 提示词/UA 指纹。")
+    if c == RISK_CODE_ACCOUNT:
+        return ("account_restricted", "上游已限制该账号（code 11140）；"
+                "就地停手不换号，避免连坐整个账号池。")
+    return (None, None)
+
+
+def record_restriction(name):
+    """记录 11140 命中账号；同窗内 ≥2 个不同账号被限制则全池暂停，返回剩余秒数"""
+    global _restriction_hold_until
+    now = time.time()
+    with _lock:
+        _restriction_events[:] = [
+            (t, n) for t, n in _restriction_events
+            if now - t <= RESTRICTION_WINDOW_SECONDS
+        ]
+        _restriction_events.append((now, name))
+        distinct = {n for _, n in _restriction_events}
+        if len(distinct) >= 2 and RESTRICTION_HOLD_SECONDS > 0:
+            _restriction_hold_until = max(
+                _restriction_hold_until, now + RESTRICTION_HOLD_SECONDS)
+        return max(0.0, _restriction_hold_until - now)
+
+
+def restriction_hold_remaining():
+    with _lock:
+        return max(0.0, _restriction_hold_until - time.time())
+
+
+def is_zero_output(result):
+    """零输出守卫：上游收下请求却零输出（200 + length + 正文/思考/工具全空）"""
+    if not isinstance(result, dict):
+        return False
+    choices = result.get("choices") or []
+    if not choices:
+        return False
+    ch = choices[0] if isinstance(choices[0], dict) else {}
+    if ch.get("finish_reason") != "length":
+        return False
+    msg = ch.get("message") or {}
+    if not isinstance(msg, dict):
+        return False
+    return (not (msg.get("content") or "").strip()
+            and not (msg.get("reasoning_content") or "").strip()
+            and not msg.get("tool_calls"))
+
 
 # 单次请求最多切换账号次数：账号数不足 10 按实际数，硬顶 10（二期第 1 批）
 MAX_SWITCH_RETRY = 10
@@ -1861,9 +1982,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def _json(self, code, obj, log_obj=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        rid = getattr(self, "_request_id", None)
+        if not rid:
+            rid = _uuid.uuid4().hex[:12]
+            self._request_id = rid
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Request-Id", rid)
+        for k, v in (getattr(self, "_extra_headers", None) or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
         # P1 记账：所有 JSON 响应统一在此落账（流式成功在 _stream_response 落账）
@@ -1950,23 +2078,29 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # 客户端请求体里的 stream 字段在转发前被覆盖，这里还原客户端原始意图
         return getattr(self, "_client_stream", False)
 
-    def _err(self, code, message, etype=None):
+    def _err(self, code, message, etype=None, hint=None):
         """按当前端点协议形状回错误（A 包）：chat/responses 用 OpenAI 形态，
-        messages 用 Anthropic 形态 {type:error,error:{type,message}}。"""
+        messages 用 Anthropic 形态 {type:error,error:{type,message}}。
+        hint 为可行动诊断提示，只作附加字段，不改变状态码与 error.message。"""
         if getattr(self, "_fmt", "chat") == "messages":
-            self._json(code, {"type": "error", "error": {
-                "type": etype or "api_error", "message": message}})
+            obj = {"type": "error", "error": {
+                "type": etype or "api_error", "message": message}}
         else:
             obj = {"error": {"message": message}}
             if etype:
                 obj["error"]["type"] = etype
-            self._json(code, obj)
+        if hint:
+            obj["gateway_hint"] = hint
+        self._json(code, obj)
 
     def _stream_response_translated(self, resp, fmt):
         """翻译端点的流式回写：边翻译边下发，结束时按上游 usage 落账。"""
+        rid = getattr(self, "_request_id", None) or _uuid.uuid4().hex[:12]
+        self._request_id = rid
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Request-Id", rid)
         account = (getattr(self, "_ctx", None) or {}).get("account") or ""
         self.send_header("X-Rotator-Account", urllib.parse.quote(account))
         self.end_headers()
@@ -1990,9 +2124,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                             t_out=u.get("completion_tokens"))
 
     def _stream_response(self, resp):
+        rid = getattr(self, "_request_id", None) or _uuid.uuid4().hex[:12]
+        self._request_id = rid
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Request-Id", rid)
         # HTTP 头仅支持 ASCII：中文名 URL 编码后放入。
         # 账号名取本次请求自己的记账上下文（_ctx），不用类级共享状态——
         # 并发请求下共享 state 会让响应头串到别的请求的账号上。
@@ -2038,6 +2175,28 @@ def do_POST_wrapper(self):
     self._path = (self.path or "").split("?")[0]
     try:
         length = int(self.headers.get("Content-Length") or 0)
+    except ValueError:
+        length = 0
+    if length > MAX_PAYLOAD_BYTES:
+        # 先排空有限字节再回 413，避免 net/http 直接关连接让客户端看到 connection reset
+        remain = min(length, 1024 * 1024)
+        try:
+            while remain > 0:
+                chunk = self.rfile.read(min(remain, 65536))
+                if not chunk:
+                    break
+                remain -= len(chunk)
+        except Exception:
+            pass
+        fmt = _POST_ROUTES.get(self._path)
+        if fmt == "messages":
+            self._json(413, {"type": "error", "error": {
+                "type": "api_error", "message": "payload_too_large"}})
+        else:
+            self._json(413, {"error": {"message": "payload_too_large",
+                                       "type": "payload_too_large"}})
+        return
+    try:
         raw = self.rfile.read(length) if length else b"{}"
         obj = json.loads(raw)
         self._client_stream = bool(obj.get("stream"))
@@ -2078,6 +2237,14 @@ def _patched(self):
 
 def _handle(self, req_body):
     _sync_sessions()   # 面板新授权/删除账号后立即生效，不必重启容器
+    # 11140 连坐保护：同 15 分钟窗内 ≥2 个不同账号被上游限制时全池暂停派发，
+    # 防止一个请求顺着轮转把整池账号逐个送进风控。
+    hold = restriction_hold_remaining()
+    if hold > 0:
+        self._extra_headers = {"Retry-After": str(max(1, int(hold)))}
+        self._err(503, "上游风控连坐保护：全池暂停派发，%ds 后自动恢复" % int(hold),
+                  "account_restricted_hold")
+        return
     model = (req_body.get("model") or "").strip()
     model_l = model.lower()
     # A 包模型路由：Claude/Codex 档位名先改写到上游模型，再走别名归一。
@@ -2110,6 +2277,8 @@ def _handle(self, req_body):
     cur_quota_res = None  # 引擎预占凭证，与 _inuse 占用同生同死
     quota_committed = False
     quota_state = {"skip_reasons": {}}  # 跨切换轮次累计，用于 503 分类
+    zero_output_seen = False
+    zero_output_retries = 0
     max_switch = min(len(self.sessions), MAX_SWITCH_RETRY)
     try:
         for _ in range(max_switch):
@@ -2124,6 +2293,11 @@ def _handle(self, req_body):
                                        exclude=tried, sticky=sticky_account,
                                        quota_state=quota_state)
             if session is None:
+                if zero_output_seen:
+                    self._err(502, "上游返回零输出（finish_reason=length 且正文/思考/工具全空）",
+                              "zero_output_length",
+                              hint="缩短输入或调大 max_tokens；这是请求形态问题，账号未被冷却。")
+                    return
                 if quota_state.get("all_threshold"):
                     self._err(
                         503,
@@ -2178,6 +2352,23 @@ def _handle(self, req_body):
                     err_text = e.read().decode("utf-8", "replace")
                 except Exception:
                     pass
+                # 上游风控码识别：11128 渠道指纹 / 11140 账号异常。
+                # 两者都不是额度问题，禁止换号重试或冷却账号。
+                risk_cat, risk_hint = classify_upstream_risk(None, err_text)
+                if risk_cat == "account_restricted":
+                    hold = record_restriction(session.name)
+                    sys.stderr.write(
+                        "🛑 %s 命中上游 11140 风控，就地停手不换号（全池暂停剩余 %ds）\n"
+                        % (session.name, int(hold)))
+                    self._err(e.code, err_text[:500] or ("HTTP %s" % e.code),
+                              hint=risk_hint)
+                    return
+                if risk_cat == "channel":
+                    sys.stderr.write("⚠️ 上游 11128 渠道校验拒绝 %s/%s（换号无效）\n"
+                                     % (session.name, self._ctx["model"]))
+                    self._err(e.code, err_text[:500] or ("HTTP %s" % e.code),
+                              hint=risk_hint)
+                    return
                 # 二期第 1 批：429/402 只观测落盘，不启用引擎自带冷却/耗尽
                 # （现行 mark_model 的 600s soft + exhausted_date 是唯一状态通道）
                 if e.code in EXHAUST_HTTP_CODES:
@@ -2230,6 +2421,20 @@ def _handle(self, req_body):
                     result = aggregate_stream(resp)
                 except Exception as e:
                     self._err(502, "读取上游响应失败: %s" % str(e)[:150])
+                    return
+                # 零输出守卫：上游 200 + finish_reason=length + 正文/思考/工具全空。
+                # 此前被当成成功回空回复；现在换号重发一次，不罚账号也不冷却。
+                if is_zero_output(result):
+                    zero_output_seen = True
+                    self._last_usage = None
+                    if zero_output_retries < 1:
+                        zero_output_retries += 1
+                        sys.stderr.write("⚠️ %s/%s 零输出（length 且内容全空），换号重发一次，不罚账号\n"
+                                         % (session.name, self._ctx["model"]))
+                        continue
+                    self._err(502, "上游返回零输出（finish_reason=length 且正文/思考/工具全空）",
+                              "zero_output_length",
+                              hint="缩短输入或调大 max_tokens；这是请求形态问题，账号未被冷却。")
                     return
                 if fmt == "messages":
                     self._json(200, chat_to_anthropic(result, self._ctx["model"]),

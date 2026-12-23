@@ -69,3 +69,13 @@ python -m pytest tests -q
 - **协议扩展（网关）**：新增 Anthropic `/v1/messages`（Claude Code 直连，支持 `x-api-key` 鉴权）与 OpenAI `/v1/responses`（Codex 直连），含流式 SSE 逐事件翻译（思考/文本/工具调用分块）与非流式聚合翻译；新增**模型路由**：客户端档位名（opus/sonnet/haiku 及 claude-* 全名）按路由表改写到上游模型，可用环境变量 `WB_MODEL_ROUTES`（JSON）覆盖。
 - **成长中心（面板）**：每日签到后自动跑一轮成长中心——Buddy 旅行礼物、任务接单与领奖、断登补登（每轮≤1 张）、连登三档兑换、盲盒抽奖、能量开 Buddy、派出 Buddy；接口契约对齐社区实测实现（接单复数数组、兑换档位标识、client_token 防重放、写操作不重试）。结果落签到日志并汇总进总览「今日成长中心」统计卡；设置里可关（`growth_enabled`）。
 - **面板 UI**：新增网关协议与模型路由卡、成长日志徽章与今日成长统计、滚动表格表头吸顶、窄屏网格防溢出、焦点可见与减动效适配。
+
+## 本轮完善（2026-12-23，对标三个社区参考项目）
+
+参考 `misakano7545/workbuddy2api-panel`、`ithtelab/workbuddy-manager`、`niyouqianma/workbuddy2api-hub`，按「低侵入、不破坏既有 22 条 API 与 V6 前端」原则采纳以下能力（均落在 `wb-rotator/rotator.py`，默认行为向后兼容）：
+
+- **入站安全护栏**：`hmac.compare_digest` 常量时间密钥比较；`WB_MAX_PAYLOAD_BYTES`（默认 64 MiB，钳制在 8–512 MiB）超限先排空有限字节再回 413 `payload_too_large`；所有响应带 `X-Request-Id`。
+- **上游风控码识别**：解析嵌套 JSON 错误体中的数字 `code`；识别 `11128`（渠道指纹校验，附 `gateway_hint` 说明换号无效）与 `11140`（账号异常被限制，就地停手不换号；同 15 分钟窗内 ≥2 个不同账号命中则全池暂停 `WB_UPSTREAM_RESTRICTION_HOLD_SECONDS` 秒，默认 1800，期间 503 `account_restricted_hold` + `Retry-After`）。
+- **非流式零输出守卫**：`finish_reason=length` 且正文/思考/工具全空时换号重发一次，仍失败回 502 `zero_output_length` 并给出可行动提示；不罚账号、不冷却（属请求形态问题）。
+
+暂缓项（涉及状态机或数据面较大改动，留待单批）：TTFB 延迟感知选号、额度窗口重置主动探针、多 API Key 分发与调用轨迹抓包、代理池与模型规则可视化视图。

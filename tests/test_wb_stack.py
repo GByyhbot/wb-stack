@@ -1478,3 +1478,86 @@ def test_quota_status_priority_merge(mgr):
     c = merged(success_count=1)
     assert c["status"] == "normal"
 
+
+# ---------------------------------------------------------------------------
+# 对标社区参考项目：安全护栏 / 上游风控识别 / 零输出守卫
+# ---------------------------------------------------------------------------
+def test_extract_error_code_nested_json(rot):
+    """上游错误体常把 code 藏在 error.message 的 JSON 字符串里"""
+    body = json.dumps({"type": "error", "error": {
+        "type": "api_error",
+        "message": json.dumps({"code": 11128, "msg": "Illegal API invocation from an unapproved channel"}),
+    }})
+    assert rot.extract_error_code(body) == 11128
+    assert rot.extract_error_code('{"code":11140,"msg":"异常"}') == 11140
+    assert rot.extract_error_code("plain error without code") is None
+
+
+def test_classify_upstream_risk(rot):
+    cat, hint = rot.classify_upstream_risk(None, '{"code":11128}')
+    assert cat == "channel" and "11128" in hint and "换号重试无效" in hint
+    cat, hint = rot.classify_upstream_risk(None, '{"code":11140}')
+    assert cat == "account_restricted" and "11140" in hint and "不换号" in hint
+    assert rot.classify_upstream_risk(None, '{"code":429}') == (None, None)
+
+
+def test_record_restriction_hold_on_two_accounts(rot, monkeypatch):
+    """同窗内 2 个不同账号命中 11140 → 全池暂停；单账号不触发连坐暂停"""
+    monkeypatch.setattr(rot, "_restriction_events", [])
+    monkeypatch.setattr(rot, "_restriction_hold_until", 0.0)
+    monkeypatch.setattr(rot, "RESTRICTION_HOLD_SECONDS", 1800)
+    assert rot.record_restriction("甲") == 0.0
+    assert rot.record_restriction("甲") == 0.0
+    assert rot.record_restriction("乙") > 0
+    assert rot.restriction_hold_remaining() > 0
+    monkeypatch.setattr(rot, "_restriction_events", [])
+    monkeypatch.setattr(rot, "_restriction_hold_until", 0.0)
+
+
+def test_zero_output_detection(rot):
+    """仅 200 + length + 正文/思考/工具全空才判零输出"""
+    empty = {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}
+    assert rot.is_zero_output(empty) is True
+    assert rot.is_zero_output({"choices": [{"finish_reason": "stop", "message": {"content": ""}}]}) is False
+    assert rot.is_zero_output({"choices": [{"finish_reason": "length",
+                                           "message": {"content": "hi"}}]}) is False
+    assert rot.is_zero_output({"choices": [{"finish_reason": "length",
+                                           "message": {"content": "", "reasoning_content": "thinking"}}]}) is False
+    assert rot.is_zero_output({"choices": [{"finish_reason": "length",
+                                           "message": {"content": "", "tool_calls": [{"id": "1"}]}}]}) is False
+
+
+def test_require_auth_constant_time_and_request_id(rot, monkeypatch):
+    """Bearer / x-api-key 均可鉴权，响应带 X-Request-Id"""
+    monkeypatch.setattr(rot, "AUTH_KEY", "secret-key")
+    h = _FakeHandler()
+    h._json = lambda code, obj, log_obj=None: rot.ProxyHandler._json(h, code, obj, log_obj)
+    h.headers = {"Authorization": "Bearer secret-key"}
+    assert rot._require_auth(h) is True
+    h.headers = {"x-api-key": "secret-key"}
+    assert rot._require_auth(h) is True
+    h.headers = {"Authorization": "Bearer wrong"}
+    assert rot._require_auth(h) is False
+    assert h.status == 401
+    assert dict(h.headers_out).get("X-Request-Id")
+
+
+def test_payload_limit_clamped_and_413(rot, monkeypatch):
+    """超限请求排空后回 413 payload_too_large，不读全量体"""
+    monkeypatch.setattr(rot, "MAX_PAYLOAD_BYTES", 8 * 1024 * 1024)
+    assert rot._load_max_payload_bytes() >= 8 * 1024 * 1024
+    monkeypatch.setenv("WB_MAX_PAYLOAD_BYTES", "1")
+    assert rot._load_max_payload_bytes() == 8 * 1024 * 1024
+    monkeypatch.setenv("WB_MAX_PAYLOAD_BYTES", "999999999999")
+    assert rot._load_max_payload_bytes() == 512 * 1024 * 1024
+    monkeypatch.delenv("WB_MAX_PAYLOAD_BYTES")
+
+    h = _FakeHandler()
+    h._json = lambda code, obj, log_obj=None: rot.ProxyHandler._json(h, code, obj, log_obj)
+    h.path = "/v1/chat/completions"
+    h.headers = {"Content-Length": str(rot.MAX_PAYLOAD_BYTES + 100)}
+    h.rfile = io.BytesIO(b"x" * 2048)
+    rot.do_POST_wrapper(h)
+    assert h.status == 413
+    assert "payload_too_large" in h.wfile.getvalue().decode("utf-8")
+
