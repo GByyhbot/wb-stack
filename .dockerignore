@@ -22,6 +22,8 @@ deploy/data/**
 deploy/.env
 deploy/deploy.py
 export_second_rt.bat
-# 前端工程：依赖目录不进构建上下文（容器内 npm ci 重建）；本地 dist 不进镜像（容器内构建产出）
+# 前端工程：依赖目录不进构建上下文（容器内 npm ci 重建）
+# 注意：wb-manager/static/dist 必须留在构建上下文里 —— NAS 热修（Dockerfile.hotfix）
+# 不跑前端构建，靠 COPY wb-manager/static 把本地已构建产物带进镜像；
+# 完整 Dockerfile 仍以 frontend-builder 阶段产物覆盖 dist，不受本地 dist 影响。
 wb-web/node_modules/**
-wb-manager/static/dist/**
