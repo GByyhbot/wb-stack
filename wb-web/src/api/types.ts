@@ -29,6 +29,30 @@ export interface Account {
   next_refresh_at?: number
   reauth_needed?: boolean
   refresh_error?: string
+  // 升级批2（P1）：6004 限额冷却截止（epoch 秒，0 表示未冷却）
+  cooldown_until?: number
+  cooldown_source?: string
+}
+
+export interface GrowthTaskLevel {
+  task: string
+  endpoints: string
+  level: 'claim' | 'manual'
+  reason: string
+}
+
+export interface GrowthTasksResponse {
+  scheduled_level: string
+  manual_levels: string[]
+  tasks: GrowthTaskLevel[]
+}
+
+export interface GrowthManualResult {
+  ok: boolean
+  mode: string
+  report: string | null
+  credits_gained: number | null
+  skipped_manual: string[]
 }
 
 export interface AccountCreatePayload {

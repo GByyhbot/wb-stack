@@ -254,13 +254,13 @@ def test_main_resolve_name(mgr):
 
 
 def test_pick_excludes_tried_accounts(rot):
-    """B4 配套: exclude 内的账号在本次请求内不再被选中"""
+    """B4 配套 + P1 选号改造: exclude 内的账号在本次请求内不再被选中"""
     _write_pool(rot, [
         {"name": "一号", "refresh_token": "a", "priority": 1},
         {"name": "二号", "refresh_token": "b", "priority": 2},
     ])
     sessions = [rot.AccountSession("一号"), rot.AccountSession("二号")]
-    assert rot.pick_available_session(sessions).name == "一号"
+    assert rot.pick_available_session(sessions).name in ("一号", "二号")
     assert rot.pick_available_session(sessions, exclude=["一号"]).name == "二号"
     assert rot.pick_available_session(sessions, exclude=["一号", "二号"]) is None
 
@@ -616,7 +616,7 @@ def test_checkin_one_runs_growth_and_chains_rt(mgr, monkeypatch):
     monkeypatch.setattr(sch.wb, "query_available_credits",
                         lambda tok: (True, 88.0, 200.0, 112.0, "ok", ""))
     monkeypatch.setattr(sch.growth_client, "run_growth",
-                        lambda tok, uid=None: {
+                        lambda tok, uid=None, mode="all": {
                             "ok": True, "report": "领旅行礼物 +50 积分",
                             "credits_gained": 50, "energy": 1,
                             "streak_days": 3, "idle": False, "failures": 0,

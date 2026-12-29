@@ -21,6 +21,7 @@ const emit = defineEmits<{
   remove: [account: Account]
   reauth: [account: Account]
   resolve: [account: Account, flag: 'pending' | 'risk' | 'all']
+  growthManual: [id: number]
 }>()
 
 const avail = computed(() => availOf(props.account))
@@ -123,6 +124,19 @@ const refreshFlags = computed(() => {
       text: `退避中，下次可刷 ${nextRefreshText.value}`,
       cls: 'bg-slate-400/12 text-[var(--text-muted)] border-[var(--border-subtle)]',
     })
+  // 升级批2（P1）：6004 限额冷却截止（上游重置墙钟 + 抖动）
+  const cd = props.account.cooldown_until || 0
+  if (cd && cd * 1000 > Date.now()) {
+    const d = new Date(cd * 1000)
+    const hhmmss = [d.getHours(), d.getMinutes(), d.getSeconds()]
+      .map((n) => String(n).padStart(2, '0'))
+      .join(':')
+    out.push({
+      key: 'cooldown',
+      text: `限额冷却至 ${hhmmss}（上游重置+抖动）`,
+      cls: 'bg-sky-400/15 text-sky-300 border-sky-400/30',
+    })
+  }
   return out
 })
 
@@ -246,6 +260,11 @@ const isBusy = (action: string) =>
       </span>
     </div>
 
+    <!-- 成长任务分级标注（升级批2：定时只跑幂等领奖，点亮类手动确认） -->
+    <div class="text-[11px] text-[var(--text-muted)]">
+      成长分级：定时仅幂等领奖 · 点亮类待手动
+    </div>
+
     <!-- 操作栏 -->
     <div class="flex items-center justify-between gap-1.5 flex-wrap pt-2.5 border-t border-[var(--border-subtle)]">
       <div class="flex gap-1.5 flex-wrap">
@@ -295,6 +314,15 @@ const isBusy = (action: string) =>
             @click="emit('validate', account.id)"
           >
             {{ isBusy('validate') ? '验证中…' : '验证' }}
+          </button>
+          <button
+            type="button"
+            class="px-2.5 py-1 rounded-lg text-[11px] border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+            :disabled="isBusy('growth')"
+            title="手动执行成长点亮类任务（接单/补登/盲盒/开 Buddy/派出）"
+            @click="emit('growthManual', account.id)"
+          >
+            {{ isBusy('growth') ? '执行中…' : '手动成长' }}
           </button>
         </template>
       </div>

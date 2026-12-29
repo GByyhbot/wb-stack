@@ -8,6 +8,8 @@ import type {
   CheckinResult,
   DiagnosticsResponse,
   GatewayInfoResponse,
+  GrowthManualResult,
+  GrowthTasksResponse,
   OAuthPollResponse,
   OAuthStartPayload,
   OAuthStartResponse,
@@ -41,6 +43,9 @@ export const accountsApi = {
   // 升级批1：手动解除刷新阻断标记（pending=待核实 / risk=风控待复核 / all=全部）
   resolveState: (id: number, flag: 'pending' | 'risk' | 'all' = 'pending') =>
     request<{ ok: boolean; flag: string }>('POST', `/api/accounts/${id}/resolve-state`, { flag }),
+  // 升级批2：手动触发成长中心（可执行点亮类）
+  growthManual: (id: number) =>
+    request<GrowthManualResult>('POST', `/api/accounts/${id}/growth`, { mode: 'manual' }),
   getActive: () => request<ActiveAccountResponse>('GET', '/api/active-account'),
   getPin: () => request<{ name: string | null }>('GET', '/api/pin-account'),
   setPin: (name: string | null) =>
@@ -73,6 +78,8 @@ export const systemApi = {
     request<{ ok: boolean; changed: string[] }>('PUT', '/api/settings', payload),
   getGatewayInfo: () => request<GatewayInfoResponse>('GET', '/api/gateway-info'),
   getDiagnostics: () => request<DiagnosticsResponse>('GET', '/api/diagnostics'),
+  // 升级批2：成长任务分级全表
+  getGrowthTasks: () => request<GrowthTasksResponse>('GET', '/api/growth/tasks'),
 }
 
 export const oauthApi = {

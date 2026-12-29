@@ -96,17 +96,19 @@ def _checkin_one(acc, trigger_source):
                 fields["quota_total"] = avail
                 fields["quota_used"] = 0
             fields["quota_checked_at"] = now
-        # B 包：签到后顺手跑一轮成长中心（旅行礼物/任务/补登/连登兑换/盲盒）。
+        # B 包：签到后顺手跑一轮成长中心。
+        # 升级批2（P1）：定时只跑幂等领奖类（mode='scheduled'），点亮类跳过并
+        # 在日志/面板显示「待手动」，用户可在面板点「手动成长」触发。
         # 用最新一代令牌进场，其轮换结果继续并入 fields 一并回写+同步网关；
         # 成长中心失败不影响签到结论，只单独落一条日志。
         if (db.get_settings() or {}).get("growth_enabled", "1") != "0":
             try:
                 growth = growth_client.run_growth(
-                    fields.get("token", acc["token"]), acc["user_id"])
+                    fields.get("token", acc["token"]), acc["user_id"], mode="scheduled")
                 if growth.get("new_rt") and growth["new_rt"] != fields.get("token", acc["token"]):
                     fields["token"] = growth["new_rt"]
                 db.add_checkin_log(acc["id"], bool(growth.get("ok")),
-                                   "成长中心：" + (growth.get("report") or "")[:400],
+                                   "成长中心(定时仅领奖)：" + (growth.get("report") or "")[:400],
                                    str(growth.get("credits_gained") or ""))
             except Exception:
                 log.exception("成长中心执行异常 %s", acc["name"])

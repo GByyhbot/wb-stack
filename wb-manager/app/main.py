@@ -18,6 +18,7 @@ from . import db
 from . import quota_status as qstatus
 from . import gateway_sync
 from . import scheduler
+from . import growth_client
 from . import workbuddy_client as wb
 from . import oauth_login
 
@@ -379,6 +380,10 @@ def api_accounts():
                 a.get("status") == "error" and not a.get("gateway_only"))
             a["refresh_error"] = st.get("unsaved_reason") or st.get("risk_reason") \
                 or a.get("refresh_error") or ""
+            # 升级批2（P1）：6004 限额冷却截止（由网关落盘、跨进程可见）
+            cd = float(st.get("cooldown_until") or 0)
+            a["cooldown_until"] = int(cd) if cd > time.time() else 0
+            a["cooldown_source"] = st.get("cooldown_source") or ""
     except Exception:
         log.exception("附加刷新状态失败")
     return {"accounts": accounts}
@@ -496,6 +501,42 @@ def api_resolve_account_state(account_id: int, body: dict | None = None):
         raise HTTPException(400, "flag 只能是 pending / risk / all")
     log.info("手动解除刷新标记 account=%s flag=%s", name, flag)
     return {"ok": True, "flag": flag, "state": rg.get_account_state(name)}
+
+
+@app.get("/api/growth/tasks")
+def api_growth_tasks():
+    """升级批2（P1）：成长任务分级全表与执行口径（供面板标注）。"""
+    return {"scheduled_level": "claim", "manual_levels": ["manual"],
+            "tasks": growth_client.growth_task_levels()}
+
+
+@app.post("/api/accounts/{account_id}/growth")
+def api_growth_manual(account_id: int, body: dict | None = None):
+    """面板手动触发成长中心（可执行点亮类；定时只跑幂等领奖类）。"""
+    acc = db.get_account(account_id)
+    if not acc:
+        raise HTTPException(404, "账号不存在")
+    mode = ((body or {}).get("mode") or "manual").strip().lower()
+    if mode not in ("manual", "scheduled"):
+        raise HTTPException(400, "mode 只能是 manual / scheduled")
+    try:
+        r = growth_client.run_growth(acc["token"], acc["user_id"], mode=mode)
+    except Exception as e:
+        log.exception("手动成长中心异常 %s", acc["name"])
+        raise HTTPException(500, "成长中心执行失败: %s" % str(e)[:150])
+    if r.get("new_rt") and r["new_rt"] != acc["token"]:
+        db.update_account(account_id, token=r["new_rt"])
+        try:
+            gateway_sync.sync_gateway_rt(acc["name"], r["new_rt"])
+        except Exception:
+            log.exception("手动成长令牌同步网关失败 %s", acc["name"])
+    db.add_checkin_log(account_id, bool(r.get("ok")),
+                       "成长中心(%s)：%s" % ("手动" if mode == "manual" else "定时",
+                                          (r.get("report") or "")[:400]),
+                       str(r.get("credits_gained") or ""))
+    return {"ok": bool(r.get("ok")), "mode": r.get("mode"),
+            "report": r.get("report"), "credits_gained": r.get("credits_gained"),
+            "skipped_manual": r.get("skipped_manual") or []}
 
 
 # ---------- 手动切换代理账号（置顶） ----------

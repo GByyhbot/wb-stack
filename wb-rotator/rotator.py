@@ -32,6 +32,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
 import sys
 import threading
@@ -275,15 +276,36 @@ def extract_error_code(body_text):
     return None
 
 
+def _rg():
+    """共享刷新防重放/请求分类模块（refresh_guard.py），与 manager 同源同落盘。"""
+    try:
+        import refresh_guard as _rg_mod
+        return _rg_mod
+    except ImportError:
+        _d = os.path.dirname(os.path.abspath(__file__))
+        if _d not in sys.path:
+            sys.path.insert(0, _d)
+        import refresh_guard as _rg_mod
+        return _rg_mod
+
+
 def classify_upstream_risk(code, body_text):
-    """识别上游风控码，返回 (类别, 可行动提示)；非风控返回 (None, None)"""
+    """识别上游风控码，返回 (类别, 可行动提示)；非风控返回 (None, None)。
+
+    升级批2（P1）：唯一分类表在 refresh_guard.UPSTREAM_REQUEST_ERRORS，
+    此处仅做旧二元组契约映射，避免 rotator 与 refresh_guard 两份分类表漂移。
+    """
     c = code if isinstance(code, int) else extract_error_code(body_text)
-    if c == RISK_CODE_CHANNEL:
-        return ("channel", "上游渠道指纹校验未通过（code 11128），"
-                "非额度或账号健康问题；换号重试无效，请检查客户端 system 提示词/UA 指纹。")
-    if c == RISK_CODE_ACCOUNT:
-        return ("account_restricted", "上游已限制该账号（code 11140）；"
-                "就地停手不换号，避免连坐整个账号池。")
+    if c is None:
+        return (None, None)
+    try:
+        cat, kind, hint = _rg().classify_request_error(code=c, body_text=body_text)
+    except Exception:
+        return (None, None)
+    if cat == "request" and kind == "channel":
+        return ("channel", hint)
+    if cat == "account" and kind == "account_restricted":
+        return ("account_restricted", hint)
     return (None, None)
 
 
@@ -960,6 +982,159 @@ def _sync_sessions():
                          (len(names), ", ".join(names)))
 
 
+# ----------------------------------------------------------------------------
+# 升级批2（P1）：选号权重（快过期积分优先 + 短名单加权随机）
+# 机制参考（MIT）：ithtelab/workbuddy-manager（积分到期临近程度加权）
+# 只读本地现有额度数据与网关自身请求日志：不新增上游查询、不加大巡检频率；
+# 数据缺失/过期时对应因子取中性 1.0，绝不因此把账号踢出候选集。
+# ----------------------------------------------------------------------------
+SHORTLIST_SIZE = 3
+_SELECTION_STATS_CACHE = {"quota_at": 0.0, "load_at": 0.0, "quota": {}, "load": {}}
+_SELECTION_STATS_TTL = 30.0
+
+
+def _selection_quota_stats(now=None):
+    """只读面板 DB 本地额度快照：{name: {'days_left':..., 'ratio':...}}。"""
+    now = time.time() if now is None else now
+    cache = _SELECTION_STATS_CACHE
+    if now - cache["quota_at"] < _SELECTION_STATS_TTL:
+        return cache["quota"]
+    out = {}
+    db_path = os.environ.get("WB_DB_PATH", "").strip()
+    if db_path and os.path.isfile(db_path):
+        try:
+            import sqlite3 as _sq
+            conn = _sq.connect(db_path, timeout=2.0)
+            try:
+                rows = conn.execute(
+                    "SELECT name, quota_total, quota_used, quota_expire_at, quota_checked_at "
+                    "FROM accounts").fetchall()
+            finally:
+                conn.close()
+            from datetime import datetime as _dt
+            from datetime import timedelta as _td
+            from datetime import timezone as _tz
+            tz8 = _tz(_td(hours=8))
+            for name, total, used, exp, checked in rows:
+                rec = {}
+                if exp:
+                    try:
+                        txt = str(exp).strip().replace("Z", "+00:00")
+                        dt = (_dt.fromisoformat(txt) if "T" in txt or "+" in txt
+                              else _dt.strptime(txt[:19], "%Y-%m-%d %H:%M:%S")
+                              if len(txt) > 10 else _dt.strptime(txt[:10], "%Y-%m-%d"))
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=tz8)
+                        rec["days_left"] = (dt.timestamp() - now) / 86400.0
+                    except Exception:
+                        pass
+                if checked:
+                    try:
+                        t, u = float(total or 0), float(used or 0)
+                        rec["ratio"] = max(0.0, (t - u) / t) if t > 0 else None
+                    except (TypeError, ValueError):
+                        pass
+                out[name] = rec
+        except Exception:
+            out = {}
+    cache["quota"] = out
+    cache["quota_at"] = now
+    return out
+
+
+def _selection_load_stats(now=None):
+    """读网关当日请求日志，统计每账号近期（今日）请求量，越少权重越高。"""
+    now = time.time() if now is None else now
+    cache = _SELECTION_STATS_CACHE
+    if now - cache["load_at"] < _SELECTION_STATS_TTL:
+        return cache["load"]
+    out = {}
+    try:
+        fp = os.path.join(LOG_DIR, "requests-%s.jsonl" % datetime.now().strftime("%Y%m"))
+        if os.path.isfile(fp):
+            day = datetime.now().strftime("%F")
+            with open(fp, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()[-2000:]
+            for line in lines:
+                try:
+                    rec = json.loads(line)
+                    if str(rec.get("ts") or "").startswith(day):
+                        nm = rec.get("account")
+                        if nm:
+                            out[nm] = out.get(nm, 0) + 1
+                except Exception:
+                    continue
+    except Exception:
+        out = {}
+    cache["load"] = out
+    cache["load_at"] = now
+    return out
+
+
+def _selection_weight(name, acc, quota_stats, load_stats, load_mean):
+    """返回 (weight, factors)；所有因子缺失取中性 1.0。"""
+    q = quota_stats.get(name) or {}
+    # 因子1：积分到期临近（0~14 天内越高；缺失/已过期中性）
+    days = q.get("days_left")
+    if days is not None and 0 <= days <= 14:
+        f_exp = 1.0 + 1.5 * (1.0 - days / 14.0)
+    else:
+        f_exp = 1.0
+    # 因子2：剩余额度（本地额度占比；缺失取 accounts.json 缓存积分，仍缺失中性）
+    ratio = q.get("ratio")
+    if ratio is None:
+        lc = acc.get("last_credits")
+        ratio = max(0.0, min(1.0, float(lc) / 1000.0)) if lc is not None else None
+    f_credit = (0.8 + 0.5 * ratio) if ratio is not None else 1.0
+    # 因子3：近期请求量（低于均值权重高，摊平流量；无请求数据中性）
+    cnt = load_stats.get(name)
+    f_load = (max(0.7, min(1.5, 1.0 + 0.5 * (load_mean - cnt) / max(1.0, load_mean)))
+              if cnt is not None and sum(load_stats.values()) > 0 else 1.0)
+    weight = max(0.3, min(6.0, f_exp * f_credit * f_load))
+    factors = {"exp": round(f_exp, 2), "credit": round(f_credit, 2),
+               "load": round(f_load, 2), "req_today": cnt or 0}
+    return weight, factors
+
+
+def _weighted_pick(candidates, accounts, now=None):
+    """取权重前 SHORTLIST_SIZE 短名单，再在短名单内加权随机。"""
+    quota_stats = _selection_quota_stats(now)
+    load_stats = _selection_load_stats(now)
+    load_mean = (sum(load_stats.values()) / float(len(load_stats))
+                 if load_stats else 0.0)
+    scored = []
+    for s in candidates:
+        w, f = _selection_weight(s.name, accounts.get(s.name) or {},
+                                 quota_stats, load_stats, load_mean)
+        scored.append((s, w, f))
+    scored.sort(key=lambda x: (-x[1], x[0].name))
+    short = scored[:max(1, SHORTLIST_SIZE)]
+    ws = [x[1] for x in short]
+    # 权重全相等（额度/请求量数据都缺失的中性场景）：保留 priority 顺序，
+    # 避免无依据的随机漂移，同时兼容既有优先级契约；有权重差时短名单内加权随机。
+    chosen = (short[0][0] if max(ws) - min(ws) < 1e-6
+              else random.choices([x[0] for x in short], weights=ws, k=1)[0])
+    return chosen, [x[0] for x in short], scored
+
+
+def _log_selection(model, candidates, short, chosen, mode, scored=None):
+    """选号决策 debug 级日志（候选短名单 + 选中账号 + 主要权重因子，不含 token）。"""
+    short_names = [s.name for s in short]
+    factor_txt = ""
+    if scored:
+        by_name = {x[0].name: x for x in scored}
+        factor_txt = " factors=" + ",".join(
+            "%s(%.2f,exp=%.2f,credit=%.2f,load=%.2f,req=%s)" % (
+                s.name, by_name[s.name][1], by_name[s.name][2]["exp"],
+                by_name[s.name][2]["credit"], by_name[s.name][2]["load"],
+                by_name[s.name][2]["req_today"])
+            for s in short)
+    sys.stderr.write(
+        "[rotator][debug] 选号决策 model=%s mode=%s candidates=[%s] shortlist=[%s] chosen=%s%s\n"
+        % (model or "-", mode, ",".join(s.name for s in candidates),
+           ",".join(short_names), chosen.name, factor_txt))
+
+
 def pick_available_session(sessions, model=None, exclude=None, sticky=None):
     """
     选一个可用账号会话（状态实时读文件）。
@@ -1007,25 +1182,29 @@ def pick_available_session(sessions, model=None, exclude=None, sticky=None):
             return False  # 模型级熔断
         return True
 
-    # 1. pin 置顶优先（人工决定高于粘性启发式）
+    usable_sessions = [s for s in sessions if usable(s)]
+    if not usable_sessions:
+        return None
+    # 1. pin 置顶优先（人工决定高于权重与粘性启发式）
     if pinned:
         pin_name = resolve_name(pinned, [s.name for s in sessions])
         if pin_name:
-            for s in sessions:
-                if s.name == pin_name and usable(s):
+            for s in usable_sessions:
+                if s.name == pin_name:
+                    _log_selection(model, usable_sessions, [s], s, "pin")
                     return s
     # 2. 粘性记录：仅在 pin 未设或 pin 即记录账号时生效
     if sticky:
         pin_resolved = resolve_name(pinned, [s.name for s in sessions]) if pinned else None
         if not pin_resolved or pin_resolved == sticky:
-            for s in sessions:
-                if s.name == sticky and usable(s):
+            for s in usable_sessions:
+                if s.name == sticky:
+                    _log_selection(model, usable_sessions, [s], s, "sticky")
                     return s
-    # 3. priority 遍历
-    for s in sessions:
-        if usable(s):
-            return s
-    return None
+    # 3. 升级批2（P1）：权重靠前短名单 + 短名单内加权随机，摊平单号承压
+    chosen, short, scored = _weighted_pick(usable_sessions, accounts)
+    _log_selection(model, usable_sessions, short, chosen, "weighted", scored)
+    return chosen
 
 
 # ---- P2: 账号×模型 独立状态（硬耗尽=当日模型额度尽；软冷却=429 限流临时避让） ----
@@ -1043,9 +1222,14 @@ def _load_model_state():
         return {}
 
 
-def mark_model(name, model, kind):
+def mark_model(name, model, kind, cooldown_until=None, reset_at=None):
     """kind='hard': 该账号该模型当日额度耗尽（跨自然日自动恢复）；
-       kind='soft': 429 限流，冷却 SOFT_COOLDOWN_SECONDS 后自动恢复"""
+       kind='soft': 429 限流，冷却 SOFT_COOLDOWN_SECONDS 后自动恢复；
+       kind='reset': 升级批2（P1）6004 限额，冷却截止 = 上游重置墙钟 + 抖动，
+                     解析不到重置时刻时回退固定冷却 SOFT_COOLDOWN_SECONDS。
+    状态写入 model_state.json（tmp + replace 原子写，跨进程可见），
+    并镜像一份到 refresh_guard 共享状态供面板账号卡展示冷却截止。
+    """
     with _ms_lock:
         try:
             st = json.load(open(MODEL_STATE_FILE, encoding="utf-8"))
@@ -1054,6 +1238,11 @@ def mark_model(name, model, kind):
         key = "%s|%s" % (name, model)
         if kind == "hard":
             st[key] = {"date": today(), "hard": True}
+        elif kind == "reset":
+            until = float(cooldown_until or (time.time() + SOFT_COOLDOWN_SECONDS))
+            rec = {"date": today(), "cooldown_until": until,
+                   "kind": "limit_reset", "reset_at": float(reset_at or 0)}
+            st[key] = rec
         else:
             st[key] = {"date": today(), "cooldown_until": time.time() + SOFT_COOLDOWN_SECONDS}
         # C3: 与 accounts.json 一致的原子写（tmp + replace），避免读到半截文件整表丢弃
@@ -1061,6 +1250,19 @@ def mark_model(name, model, kind):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f, ensure_ascii=False, indent=1)
         os.replace(tmp, MODEL_STATE_FILE)
+    if kind == "reset":
+        try:
+            latest = max((float(v.get("cooldown_until") or 0) for k, v in st.items()
+                          if k.startswith(name + "|")), default=0.0)
+            _rg().set_cooldown(name, latest, "6004")
+        except Exception:
+            pass
+
+
+def model_cooldown_until(name, model):
+    """该账号该模型的冷却截止 epoch（0 表示未冷却），供面板展示与测试对账。"""
+    e = _load_model_state().get("%s|%s" % (name, model)) or {}
+    return float(e.get("cooldown_until") or 0) if not e.get("hard") else 0.0
 
 
 def model_blocked(name, model):
@@ -1070,7 +1272,7 @@ def model_blocked(name, model):
         return False
     if e.get("hard"):
         return e.get("date") == today()  # 跨日自动恢复
-    return time.time() < e.get("cooldown_until", 0)
+    return time.time() < float(e.get("cooldown_until") or 0)
 
 
 def get_pinned():
@@ -2569,22 +2771,42 @@ def _handle(self, req_body):
                     err_text = e.read().decode("utf-8", "replace")
                 except Exception:
                     pass
-                # 上游风控码识别：11128 渠道指纹 / 11140 账号异常。
-                # 两者都不是额度问题，禁止换号重试或冷却账号。
-                risk_cat, risk_hint = classify_upstream_risk(None, err_text)
-                if risk_cat == "account_restricted":
+                # 升级批2（P1）：统一请求路径错误分类（与 refresh_guard 共表）。
+                # request 级（11128 通道/6021 渠道满/参数错）：直接回调用方，
+                # 不罚号（不记 exhausted、不计数、不冷却）、不换号轮转。
+                err_code = extract_error_code(err_text)
+                cat, kind, hint = _rg().classify_request_error(
+                    code=err_code, http_code=e.code, body_text=err_text,
+                    account=session.name)
+                if cat == "request":
+                    sys.stderr.write(
+                        "[rotator] 请求级错误 %s/%s code=%s http=%s kind=%s：不罚号、不换号\n"
+                        % (session.name, self._ctx["model"], err_code, e.code, kind))
+                    self._err(e.code, err_text[:500] or ("HTTP %s" % e.code), hint=hint)
+                    return
+                if cat == "account" and kind == "account_restricted":
                     hold = record_restriction(session.name)
                     sys.stderr.write(
                         "🛑 %s 命中上游 11140 风控，就地停手不换号（全池暂停剩余 %ds）\n"
                         % (session.name, int(hold)))
                     self._err(e.code, err_text[:500] or ("HTTP %s" % e.code),
-                              hint=risk_hint)
+                              hint=hint)
                     return
-                if risk_cat == "channel":
-                    sys.stderr.write("⚠️ 上游 11128 渠道校验拒绝 %s/%s（换号无效）\n"
-                                     % (session.name, self._ctx["model"]))
-                    self._err(e.code, err_text[:500] or ("HTTP %s" % e.code),
-                              hint=risk_hint)
+                if cat == "account" and kind == "limit_reset":
+                    # 6004：冷却对齐上游重置墙钟 + 小幅抖动，落盘跨进程可见；
+                    # 不改 quota 统计与 observe 口径。
+                    rg = _rg()
+                    reset_epoch = rg.parse_reset_wall_epoch(err_text)
+                    until = ((reset_epoch + rg.COOLDOWN_JITTER_SECONDS) if reset_epoch
+                             else (time.time() + SOFT_COOLDOWN_SECONDS))
+                    mark_model(session.name, self._ctx["model"], "reset",
+                               cooldown_until=until, reset_at=reset_epoch or 0)
+                    sys.stderr.write(
+                        "⏳ %s/%s 命中 6004 限额，冷却至 %s（上游重置=%s，抖动=%ds）\n"
+                        % (session.name, self._ctx["model"],
+                           datetime.fromtimestamp(until).strftime("%F %T"),
+                           "有" if reset_epoch else "无", rg.COOLDOWN_JITTER_SECONDS))
+                    self._err(e.code, err_text[:500] or ("HTTP %s" % e.code), hint=hint)
                     return
                 # 二期第 1 批：429/402 只观测落盘，不启用引擎自带冷却/耗尽
                 # （现行 mark_model 的 600s soft + exhausted_date 是唯一状态通道）

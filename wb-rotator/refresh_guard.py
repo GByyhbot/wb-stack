@@ -445,3 +445,120 @@ def expires_at_from_body(body, now=None):
     except Exception:
         pass
     return 0.0
+
+
+# ===========================================================================
+# 升级批2（P1）：请求级错误分类表 & 6004 上游重置时刻解析
+# 机制参考（MIT）：linguo2625469/workbuddy2api-panel
+#   - 上游错误码分类表与「请求级错误不罚号、不换号轮转」判定
+#   - 6004 冷却对齐上游重置时刻（本仓 2026-11-28 实测 6004 响应体含
+#     「将在 YYYY-MM-DD HH:MM:SS UTC+8 重置」墙钟文本）
+# 数据驱动：新增/调整业务码只改 UPSTREAM_REQUEST_ERRORS，不改分类逻辑。
+# ===========================================================================
+UPSTREAM_REQUEST_ERRORS = {
+    # 11128: Illegal API invocation from an unapproved channel —— 渠道指纹校验（请求级）
+    11128: ("request", "channel",
+            "上游渠道指纹校验未通过（code 11128），非额度或账号健康问题；换号重试无效，请检查客户端 system 提示词/UA 指纹。"),
+    # 6021: 渠道额度已满 —— 请求级，换号无效
+    6021: ("request", "channel_full",
+            "上游渠道额度已满（code 6021），换号重试无效，请稍后重试或减少并发。"),
+    # 11140: 账号存在异常行为已被限制 —— 账号级，就地停手不换号
+    11140: ("account", "account_restricted",
+            "上游已限制该账号（code 11140）；就地停手不换号，避免连坐整个账号池。"),
+    # 6004: 频率/额度限额，带上游重置时刻 —— 账号级冷却，不改 quota 统计
+    6004: ("account", "limit_reset",
+           "上游限额（code 6004），按上游重置时刻冷却该账号，不改 quota 统计与 observe 口径。"),
+}
+
+REQUEST_PARAM_HTTP_CODES = {400, 422}
+REQUEST_PARAM_KEYWORDS = (
+    "invalid param", "invalid_request", "bad request", "参数错误", "参数不合法", "参数无效",
+)
+
+try:
+    COOLDOWN_JITTER_SECONDS = max(0, min(300, int(os.environ.get("WB_6004_JITTER_SECONDS", "30"))))
+except ValueError:
+    COOLDOWN_JITTER_SECONDS = 30
+
+
+def parse_reset_wall_epoch(body_text, now=None):
+    """解析上游响应体里的重置墙钟文本（实测样例：
+    「您的使用量已超出频率限制，将在 2026-11-27 14:16:29 UTC+8 重置」），
+    返回 epoch 秒；解析不到返回 None，绝不猜。"""
+    import re as _re
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    s = str(body_text or "")
+    m = _re.search(
+        r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\s*"
+        r"(?:UTC([+-]\d{1,2})(?::?(\d{2}))?|Z)?", s)
+    if not m:
+        return None
+    try:
+        d_part, t_part, tz_h, tz_m = m.group(1), m.group(2), m.group(3), m.group(4)
+        if tz_h is not None:
+            hours = int(tz_h)
+            minutes = int(tz_m or 0)
+            if hours < 0:
+                minutes = -minutes
+            tz = _tz(_td(hours=hours, minutes=minutes))
+        else:
+            # 实测上游文本显式带 UTC+8；未带时区时按东八区解释，避免本机时区漂移
+            tz = _tz(_td(hours=8))
+        dt = _dt.strptime(d_part + " " + t_part, "%Y-%m-%d %H:%M:%S").replace(tzinfo=tz)
+        ts = dt.timestamp()
+        # 已过去的墙钟视为无效（避免把次日/陈旧的字段误当未来重置点）
+        return ts if ts > (time.time() if now is None else now) else None
+    except Exception:
+        return None
+
+
+def classify_request_error(code=None, http_code=None, body=None, body_text="", account=""):
+    """统一请求路径分类，返回 (category, kind, hint)。
+
+    category ∈ {request, account, transient}：
+    - request：请求级错误（11128 通道、6021 渠道满、参数错）→ 不罚号、不换号轮转；
+    - account：账号级错误（11140 受限、6004 限额、401/403 鉴权）→ 账号级动作；
+    - transient：网络/5xx/未知业务码 → 现有重试口径 + 一条可观测日志
+      （只记业务码与账号名，不含 token/请求体）。
+    """
+    import logging as _logging
+    if code is None and isinstance(body, dict):
+        code = body.get("code")
+    text = str(body_text or "")
+    if isinstance(body, dict):
+        text = text or str(body.get("msg") or body.get("message") or "")
+    try:
+        code_int = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        code_int = None
+    low = text.lower()
+    if code_int is not None:
+        table = UPSTREAM_REQUEST_ERRORS.get(code_int)
+        if table:
+            return table
+        if any(k in low for k in REQUEST_PARAM_KEYWORDS):
+            return ("request", "param", "请求参数无效，请检查模型名与消息体格式；不罚号、换号无效。")
+        # 未知业务码：不因 HTTP 400/422 就误判为参数错，默认 transient 并留可观测日志
+        _logging.getLogger("rotator.upstream_classify").warning(
+            "未知上游业务码 code=%s account=%s http=%s，按 transient 处理",
+            code_int, account or "-", http_code)
+        return ("transient", "unknown_code", "未知上游业务码，按 transient 处理。")
+    if http_code in REQUEST_PARAM_HTTP_CODES or any(k in low for k in REQUEST_PARAM_KEYWORDS):
+        return ("request", "param", "请求参数无效，请检查模型名与消息体格式；不罚号、换号无效。")
+    if http_code in (401, 403):
+        return ("account", "auth", "上游鉴权拒绝，走强刷换号或跳过该账号。")
+    if http_code is not None and int(http_code) >= 500:
+        return ("transient", "upstream_5xx", "上游 5xx 临时故障，按现有重试口径处理。")
+    return ("transient", "network_or_unknown", "上游临时错误，按现有重试口径处理。")
+
+
+def set_cooldown(account, until, source="6004"):
+    """6004 冷却镜像写入共享状态文件（跨进程可见，供面板账号卡显示）。"""
+    return update_account_state(account, cooldown_until=float(until or 0),
+                                cooldown_source=str(source)[:40],
+                                updated_at=time.time())
+
+
+def clear_cooldown(account):
+    return update_account_state(account, cooldown_until=0, cooldown_source="")
+

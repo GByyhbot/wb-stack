@@ -195,6 +195,26 @@ async function handleRefreshQuota(id: number) {
   }
 }
 
+async function handleGrowthManual(id: number) {
+  cardBusyKey.value = `${id}:growth`
+  try {
+    const d = await accountsApi.growthManual(id)
+    store.notify(
+      d.ok
+        ? `成长完成${d.credits_gained ? ` +${d.credits_gained} 积分` : ''}${
+            d.skipped_manual.length ? `（跳过 ${d.skipped_manual.length} 项点亮）` : ''
+          }`
+        : `成长失败: ${d.report || '未知错误'}`,
+      d.ok,
+    )
+    await Promise.allSettled([store.fetchAccounts(), store.fetchLogs(100)])
+  } catch (e) {
+    store.notify(`成长异常: ${e instanceof Error ? e.message : e}`, false)
+  } finally {
+    cardBusyKey.value = null
+  }
+}
+
 async function handleValidate(id: number) {
   cardBusyKey.value = `${id}:validate`
   try {
@@ -338,7 +358,7 @@ async function confirmDelete() {
           {{ store.growthToday.seen ? `+${store.growthToday.sum}` : '0'
           }}<span class="text-sm font-medium text-[var(--text-muted)] ml-0.5">积分</span>
         </div>
-        <div class="text-[11px] text-[var(--text-muted)] mt-1">旅行礼物 · 任务 · 连登兑换 · 盲盒</div>
+        <div class="text-[11px] text-[var(--text-muted)] mt-1">定时仅幂等领奖 · 点亮类手动确认</div>
       </div>
 
       <div class="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
@@ -502,6 +522,7 @@ async function confirmDelete() {
             @remove="deleteTarget = $event"
             @reauth="handleReauth"
             @resolve="handleResolveState"
+            @growth-manual="handleGrowthManual"
           />
         </div>
       </div>
