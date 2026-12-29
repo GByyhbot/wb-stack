@@ -57,8 +57,20 @@ def data_dir():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)))
 
 
+def canonical_account(account):
+    """账号名归一：面板昵称可能带括号备注（「主号(主人)」），网关池里是裸名（「主号」）。
+    两侧的锁/pending/计数必须以同一账号为粒度，否则会各记一份、互相看不见。
+    仅去掉末尾成对括号备注；不含括号的名字原样返回。
+    """
+    s = str(account or "").strip()
+    i = s.find("(")
+    if i > 0 and s.endswith(")"):
+        s = s[:i].strip()
+    return s
+
+
 def _acc_key(account):
-    return hashlib.sha1(("acc:" + str(account or "")).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha1(("acc:" + canonical_account(account)).encode("utf-8")).hexdigest()[:16]
 
 
 def rt_fingerprint(rt):
