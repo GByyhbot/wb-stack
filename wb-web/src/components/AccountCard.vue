@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Clock, Flame, Hourglass, Pin, Star } from 'lucide-vue-next'
+import { Clock, Flame, Hourglass, Pin, RefreshCw, Star } from 'lucide-vue-next'
 import type { Account } from '@/api'
 import { AVATAR_COLORS, availOf, fmtCredits } from '@/utils/format'
 
@@ -19,6 +19,8 @@ const emit = defineEmits<{
   validate: [id: number]
   toggleStatus: [account: Account]
   remove: [account: Account]
+  reauth: [account: Account]
+  resolve: [account: Account, flag: 'pending' | 'risk' | 'all']
 }>()
 
 const avail = computed(() => availOf(props.account))
@@ -62,6 +64,66 @@ const statusMeta = computed(() => {
     text: '停用',
     cls: 'bg-slate-400/12 text-[var(--text-muted)] border-[var(--border-subtle)]',
   }
+})
+
+// 已添加（面板纳管、非仅代理）且需要重新登录的账号：
+// 状态为「异常」（令牌失效）或积分已过期，都可直接重新授权原账号。
+const needsReauth = computed(() => {
+  const a = props.account
+  if (a.gateway_only || a.id == null) return false
+  return (
+    a.status === 'error' ||
+    Boolean(expireInfo.value?.expired) ||
+    Boolean(a.reauth_needed) ||
+    Boolean(a.token_unsaved) ||
+    Boolean(a.account_risk) ||
+    (a.session_dead_count ?? 0) >= 3
+  )
+})
+
+// 升级批1：刷新防重放状态（待核实 / token_unsaved / 风控待复核 / session_dead 计数 / 下次可刷）
+const nextRefreshText = computed(() => {
+  const ts = props.account.next_refresh_at || 0
+  if (!ts || ts * 1000 <= Date.now()) return ''
+  const d = new Date(ts * 1000)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+})
+const refreshFlags = computed(() => {
+  const a = props.account
+  const out: { key: string; text: string; cls: string; canClear?: boolean }[] = []
+  if (a.pending_review)
+    out.push({
+      key: 'pending',
+      text: `待核实（上次刷新未落盘，${Math.max(1, Math.ceil((a.pending_remaining || 0) / 60))} 分钟后可重试）`,
+      cls: 'bg-amber-400/15 text-amber-300 border-amber-400/30',
+      canClear: true,
+    })
+  if (a.token_unsaved)
+    out.push({
+      key: 'unsaved',
+      text: '令牌未落盘（已停用旧令牌，需重新授权）',
+      cls: 'bg-rose-400/15 text-[var(--red)] border-rose-400/30',
+    })
+  if (a.account_risk)
+    out.push({
+      key: 'risk',
+      text: '上游风控待复核（已暂停刷新与派发）',
+      cls: 'bg-orange-400/15 text-orange-300 border-orange-400/30',
+      canClear: true,
+    })
+  if ((a.session_dead_count ?? 0) > 0)
+    out.push({
+      key: 'dead',
+      text: `令牌连续失效 ${a.session_dead_count}/3`,
+      cls: 'bg-slate-400/12 text-[var(--text-muted)] border-[var(--border-subtle)]',
+    })
+  if (nextRefreshText.value)
+    out.push({
+      key: 'next',
+      text: `退避中，下次可刷 ${nextRefreshText.value}`,
+      cls: 'bg-slate-400/12 text-[var(--text-muted)] border-[var(--border-subtle)]',
+    })
+  return out
 })
 
 const isBusy = (action: string) =>
@@ -164,9 +226,37 @@ const isBusy = (action: string) =>
       </span>
     </div>
 
+    <!-- 刷新状态（升级批1：防重放/待核实/退避） -->
+    <div v-if="refreshFlags.length" class="flex flex-wrap gap-1.5">
+      <span
+        v-for="f in refreshFlags"
+        :key="f.key"
+        class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px]"
+        :class="f.cls"
+      >
+        {{ f.text }}
+        <button
+          v-if="f.canClear && account.id != null"
+          type="button"
+          class="ml-0.5 underline decoration-dotted hover:text-[var(--text-primary)] cursor-pointer"
+          @click="emit('resolve', account, f.key === 'risk' ? 'risk' : 'pending')"
+        >
+          解除
+        </button>
+      </span>
+    </div>
+
     <!-- 操作栏 -->
     <div class="flex items-center justify-between gap-1.5 flex-wrap pt-2.5 border-t border-[var(--border-subtle)]">
       <div class="flex gap-1.5 flex-wrap">
+        <button
+          v-if="needsReauth"
+          type="button"
+          class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] border cursor-pointer transition-colors bg-amber-400/15 text-amber-300 border-amber-400/35 hover:bg-amber-400/25"
+          @click="emit('reauth', account)"
+        >
+          <RefreshCw class="w-3 h-3" />重新授权
+        </button>
         <button
           type="button"
           class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] border cursor-pointer transition-colors disabled:opacity-50"

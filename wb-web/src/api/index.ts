@@ -38,6 +38,9 @@ export const accountsApi = {
     request<RefreshQuotaResult>('POST', `/api/accounts/${id}/refresh-quota`),
   validateToken: (id: number) =>
     request<{ ok: boolean; message: string }>('POST', `/api/accounts/${id}/validate`),
+  // 升级批1：手动解除刷新阻断标记（pending=待核实 / risk=风控待复核 / all=全部）
+  resolveState: (id: number, flag: 'pending' | 'risk' | 'all' = 'pending') =>
+    request<{ ok: boolean; flag: string }>('POST', `/api/accounts/${id}/resolve-state`, { flag }),
   getActive: () => request<ActiveAccountResponse>('GET', '/api/active-account'),
   getPin: () => request<{ name: string | null }>('GET', '/api/pin-account'),
   setPin: (name: string | null) =>

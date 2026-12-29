@@ -28,6 +28,7 @@ COPY wb-manager/static /app/static
 COPY --from=frontend-builder /app/wb-manager/static/dist /app/static/dist
 COPY wb-rotator/rotator.py /app/rotator.py
 COPY wb-rotator/quota_engine.py /app/quota_engine.py
+COPY wb-rotator/refresh_guard.py /app/refresh_guard.py
 COPY deploy/entrypoint.py /app/entrypoint.py
 COPY deploy/healthcheck.py /app/healthcheck.py
 

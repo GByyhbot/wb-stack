@@ -91,8 +91,12 @@ def _purge():
         _sessions.pop(k, None)
 
 
-def start(realm="cn", name="", priority=100):
-    """申请一次授权，返回 state 与官方登录页地址。"""
+def start(realm="cn", name="", priority=100, target_account_id=None):
+    """申请一次授权，返回 state 与官方登录页地址。
+
+    target_account_id 非空表示「扫码重登救号」：授权成功后只允许更新该账号，
+    user_id 不一致时拒绝入库（见 main._import_oauth_account）。
+    """
     cfg = REALMS.get(realm)
     if not cfg:
         raise ValueError("realm 只能是 cn（国内版）或 intl（国际版）")
@@ -111,6 +115,7 @@ def start(realm="cn", name="", priority=100):
         _sessions[state] = {
             "realm": realm, "created": time.time(), "authUrl": auth_url,
             "name": (name or "").strip(), "priority": priority, "credential": None,
+            "target_account_id": target_account_id,
         }
     return {"state": state, "authUrl": auth_url, "realm": realm,
             "domain": cfg["domain"], "expires_in": TTL_SECONDS}
@@ -172,6 +177,7 @@ def poll(state):
     with _lock:
         s["credential"] = {
             "realm": s["realm"], "name": s["name"], "priority": s["priority"],
+            "target_account_id": s.get("target_account_id"),
             "refresh_token": rt, "expires_at": _pick(d, "expiresAt", "expires_at"),
             "domain": _pick(d, "domain") or cfg["domain"], "profile": profile,
         }

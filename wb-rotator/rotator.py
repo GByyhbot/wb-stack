@@ -613,14 +613,20 @@ class TokenNetworkError(RuntimeError):
     """网络异常/上游 5xx：临时故障，不应把健康账号标记耗尽"""
 
 
-def refresh_access_token_ex(rt):
+def refresh_access_token_ex(rt, account=None):
     """同 refresh_access_token，额外返回失败类型 kind ∈ {ok, auth, network}。
 
     B4: 此前调用方分不清「令牌死了」和「网络抖了一下」，一律整号标记当日耗尽，
     一次网络抖动就能让健康账号下线一整天。这里把判定收敛到一处：
     上游给出明确业务 code 的拒绝 = auth；连不上/超时/5xx 无业务码 = network。
     返回 (ok, access_token, new_rt, msg, kind)
+
+    升级批1（P0 防重放）：account 传入时走「按账号单飞 + pending 记录 +
+    错误分类计数」的整段刷新事务（见 refresh_guard.py）；不传时保持旧的
+    裸刷新行为，兼容旧调用方与离线测试。
     """
+    if account:
+        return _guarded_refresh(account, rt)
     req = urllib.request.Request(REFRESH_URL, data=b"{}", method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("X-Refresh-Token", rt)
@@ -645,15 +651,136 @@ def refresh_access_token_ex(rt):
     return False, "", "", "code=%s %s" % (body.get("code"), (body.get("msg") or "")[:100]), "auth"
 
 
-def query_credits(rt):
+def _raw_refresh_rt(rt):
+    """单次上游刷新调用，返回 (ok, at, new_rt, msg, http_code, body)。"""
+    req = urllib.request.Request(REFRESH_URL, data=b"{}", method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("X-Refresh-Token", rt)
+    req.add_header("X-Auth-Refresh-Source", "plugin")
+    req.add_header("X-Domain", "copilot.tencent.com")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            code = getattr(resp, "status", 200) or 200
+            body = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        code = e.code
+        try:
+            body = json.loads(e.read())
+        except Exception:
+            body = {}
+        return False, "", "", "HTTP %s" % code, code, body
+    except Exception as e:
+        return False, "", "", str(e)[:120], None, {"error": str(e)}
+    if body.get("code") == 0 and isinstance(body.get("data"), dict):
+        d = body["data"]
+        at = d.get("accessToken") or ""
+        if at:
+            return True, at, d.get("refreshToken") or "", "ok", code, body
+    return False, "", "", "code=%s %s" % (body.get("code"), (body.get("msg") or "")[:100]), code, body
+
+
+def _guarded_refresh(account, rt):
+    """rotator 侧按账号单飞刷新事务（防重放）。
+
+    同进程同账号同 RT 的并发调用单飞复用同一结果；进入事务后锁内重读
+    accounts.json 中该账号最新 RT（CAS）：若与传入 rt 不同说明已被别的
+    路径轮换，绝不把旧 RT 发出去，直接采用最新 RT。整个刷新事务在锁内：
+    pending 写 → 刷新 → 落盘 → 同步面板 DB → 清 pending。
+    返回 (ok, at, new_rt, msg, kind)，kind ∈ {ok, auth, network, throttle, risk}。
+    """
+    try:
+        import refresh_guard as rg
+    except ImportError:
+        # 以文件方式被加载（单测/嵌入式）时脚本目录不在 sys.path，补一次
+        _d = os.path.dirname(os.path.abspath(__file__))
+        if _d not in sys.path:
+            sys.path.insert(0, _d)
+        import refresh_guard as rg
+
+    def _do():
+        return _guarded_refresh_locked(account, rt, rg)
+
+    res = rg.run_singleflight(account, rt, _do)
+    if res is None:
+        return False, "", "", "transient: 并发刷新等待超时", "network"
+    return res
+
+
+def _guarded_refresh_locked(account, rt, rg):
+    name = account
+    try:
+        with rg.account_refresh_lock(name):
+            # CAS：重读最新 RT
+            latest = find_account(name) or {}
+            cur_rt = latest.get("refresh_token") or rt
+            if rt and cur_rt and cur_rt != rt:
+                sys.stderr.write("[rotator] %s 刷新 CAS：传入 RT 已被轮换，采纳最新 RT 不发旧 RT\n" % name)
+                rt = cur_rt
+            # 账号级阻断状态：unsaved / account_risk / session_dead 达标 → 不再刷新
+            if rg.is_blocked(name):
+                st = rg.get_account_state(name)
+                if st.get("token_unsaved"):
+                    return False, "", "", "token_unsaved: 轮换未落盘，旧 RT 停用，请扫码重登", "auth"
+                if st.get("account_risk"):
+                    return False, "", "", "account_risk: 账号受限，待人工复核", "risk"
+                return False, "", "", "session_dead: 连续失效已停用，请扫码重登", "auth"
+            # pending 未满 30 分钟不许自动刷新
+            rem = rg.pending_remaining(name)
+            if rem > 0:
+                return False, "", "", "pending: 上次刷新未落盘，%ds 后允许复核" % int(rem), "network"
+            # 退避未到点
+            if rg.next_refresh_remaining(name) > 0:
+                return False, "", "", "throttle: 退避中，未到下次可刷时间", "throttle"
+            rg.set_pending(name, rt)
+            ok, at, new_rt, msg, http_code, body = _raw_refresh_rt(rt)
+            if ok:
+                # 落盘 + 同步；任一侧失败 → token_unsaved
+                try:
+                    persist_rotation({"name": name, "refresh_token": rt}, new_rt,
+                                     expires_at=rg.expires_at_from_body(body))
+                except Exception as e:
+                    rg.mark_unsaved(name, str(e))
+                    sys.stderr.write("[rotator] %s 刷新成功但落盘失败，标记 token_unsaved: %s\n" % (name, str(e)[:100]))
+                    return False, "", "", "token_unsaved: 落盘失败", "auth"
+                rg.clear_pending(name)
+                rg.reset_session_dead(name)
+                return True, at, new_rt, "ok", "ok"
+            # 失败分类
+            kind, detail = rg.classify_refresh_error(http_code=http_code, body=body, exc_text=msg)
+            if kind == "session_dead":
+                cnt = rg.bump_session_dead(name)
+                rg.clear_pending(name)
+                return False, "", "", "session_dead(count=%d): %s" % (cnt, detail), "auth"
+            if kind == "throttle":
+                rg.clear_pending(name)
+                b = rg.backoff_seconds(rg.get_account_state(name).get("backoff_seconds", 0), "throttle")
+                rg.update_account_state(name, backoff_seconds=b, next_refresh_at=time.time() + b)
+                return False, "", "", "throttle: %s" % detail, "throttle"
+            if kind == "account_risk":
+                rg.mark_risk(name, detail)
+                rg.clear_pending(name)
+                return False, "", "", "account_risk: %s" % detail, "risk"
+            # transient：指数退避，不改状态不计数
+            b = rg.backoff_seconds(rg.get_account_state(name).get("backoff_seconds", 0), "transient")
+            rg.update_account_state(name, backoff_seconds=b, next_refresh_at=time.time() + b)
+            return False, "", "", "transient: %s" % detail, "network"
+    except rg.LockTimeout as e:
+        return False, "", "", "transient: %s" % e, "network"
+    except Exception as e:
+        sys.stderr.write("[rotator] %s 刷新事务异常: %s\n" % (name, str(e)[:120]))
+        return False, "", "", "transient: %s" % str(e)[:120], "network"
+
+
+def query_credits(rt, account=None):
     """
     查询账号【可用积分】（真实剩余额度，而非签到接口的累计总积分）。
     接口: POST /billing/meter/get-user-resource-summary
     返回 data.TotalCredits = 各套餐 CycleRemainCapacity 之和（2026-11-06
     与客户端"可用积分"展示实测一致）。
     返回 (ok, credits, new_rt)；查询失败时 ok=False，调用方按未知处理。
+    account 传入时走防重放事务，且返回的 new_rt 由事务落盘（调用方可忽略）。
     """
-    ok, at, new_rt, msg = refresh_access_token(rt)
+    ok, at, new_rt, msg, _kind = refresh_access_token_ex(rt, account=account)
     if not ok:
         return False, None, ""
     req = urllib.request.Request(SUMMARY_URL, data=b"{}", method="POST")
@@ -675,9 +802,11 @@ def query_credits(rt):
     return False, None, new_rt
 
 
-def persist_rotation(acc, new_rt):
-    """令牌轮换后回写配置文件"""
+def persist_rotation(acc, new_rt, expires_at=0):
+    """令牌轮换后回写配置文件（expires_at 为 AT 到期时间戳，0 表示未知）。"""
     if not new_rt or new_rt == acc.get("refresh_token"):
+        if expires_at:
+            _sync_panel_db(acc.get("name"), new_rt or acc.get("refresh_token") or "", expires_at)
         return
     with _lock, _accounts_file_lock():
         accounts = load_accounts()
@@ -687,10 +816,10 @@ def persist_rotation(acc, new_rt):
                 break
         save_accounts(accounts)
         acc["refresh_token"] = new_rt
-    _sync_panel_db(acc.get("name"), new_rt)
+    _sync_panel_db(acc.get("name"), new_rt, expires_at)
 
 
-def _sync_panel_db(name, new_rt):
+def _sync_panel_db(name, new_rt, expires_at=0):
     """A1: 网关轮换出的新令牌同步回面板 DB（同名精确匹配）。
 
     背景：OAuth 入库把同一把轮换型 RT 同时写进面板 DB 与网关 accounts.json，
@@ -707,7 +836,12 @@ def _sync_panel_db(name, new_rt):
         import sqlite3
         conn = sqlite3.connect(db_path, timeout=5)
         try:
-            conn.execute("UPDATE accounts SET token=? WHERE name=?", (new_rt, name))
+            if expires_at:
+                conn.execute(
+                    "UPDATE accounts SET token=?, token_refreshed_at=?, token_expires_at=? WHERE name=?",
+                    (new_rt, time.time(), float(expires_at), name))
+            else:
+                conn.execute("UPDATE accounts SET token=? WHERE name=?", (new_rt, name))
             conn.commit()
         finally:
             conn.close()
@@ -728,28 +862,50 @@ class AccountSession:
         self.name = name
         self._at = ""
         self._at_time = 0
+        self._at_rt = ""   # 产出当前缓存 AT 的 RT；RT 变了（扫码重登/别处轮换）立即失效
 
     def current(self):
         """实时获取该账号的最新配置条目；已被删除返回 None"""
         return find_account(self.name)
 
+    def invalidate_access_token(self):
+        """丢弃缓存的 access token（上游拒绝令牌时调用）。"""
+        self._at = ""
+        self._at_time = 0
+        self._at_rt = ""
+
     def get_access_token(self):
-        # 简单缓存 30 分钟，避免每请求都刷新
-        if self._at and time.time() - self._at_time < 1800:
-            return self._at
+        # 简单缓存 30 分钟，避免每请求都刷新；但 JWT 已过期/临近过期时立即刷新。
+        # 扫码重登或别处轮换后 accounts.json 的 RT 会变：缓存 AT 对应的是旧 RT，
+        # 必须立即作废重取，否则热加载后仍拿旧令牌发请求（免重启的关键）。
+        if self._at and time.time() - self._at_time < 1800 and not _jwt_expiring(self._at):
+            cur = self.current() or {}
+            if not cur or cur.get("refresh_token") == self._at_rt:
+                return self._at
         acc = self.current()
         if not acc:
             raise RuntimeError("账号已被移除(%s)" % self.name)
-        ok, at, new_rt, msg, kind = refresh_access_token_ex(acc["refresh_token"])
+        # 升级批1（P0 防重放）：传入账号名走「单飞 + CAS + pending + 分类计数」
+        # 整段刷新事务；_guarded_refresh 内部已负责落盘与同步，这里不再重复一次。
+        ok, at, new_rt, msg, kind = refresh_access_token_ex(acc["refresh_token"], account=self.name)
         if not ok:
-            # B4: 只有上游明确拒绝才按令牌失效处理；网络故障单独抛型，
+            # B4: 只有上游明确拒绝才按令牌失效处理；网络/节流/风控单独抛型，
             # 由 _handle 决定「只跳过本次、不标记耗尽」。
             if kind == "auth":
                 raise TokenAuthError("令牌刷新被拒(%s): %s" % (self.name, msg))
+            if kind == "risk":
+                raise TokenAuthError("账号受限(%s): %s" % (self.name, msg))
             raise TokenNetworkError("令牌刷新网络失败(%s): %s" % (self.name, msg))
         self._at = at
         self._at_time = time.time()
-        persist_rotation(acc, new_rt)
+        self._at_rt = new_rt or acc.get("refresh_token") or ""
+        # 这里只在未走 guarded 路径（理论上不会）时兜底，避免二次写入。
+        cur = self.current() or {}
+        if new_rt and cur.get("refresh_token") != new_rt:
+            try:
+                persist_rotation(cur or acc, new_rt)
+            except Exception as e:
+                sys.stderr.write("[rotator] %s 兜底落盘失败: %s\n" % (self.name, str(e)[:100]))
         return at
 
 
@@ -767,7 +923,7 @@ def confirm_exhausted(session):
         acc = session.current()
         if not acc:
             return True  # 账号已删除，视作不可用
-        ok, total, _ = query_credits(acc["refresh_token"])
+        ok, total, _ = query_credits(acc["refresh_token"], account=session.name)
         return ok and total is not None and total <= 0
     except Exception:
         # 查询失败时保守处理：不标记耗尽
@@ -829,6 +985,20 @@ def pick_available_session(sessions, model=None, exclude=None, sticky=None):
             return False
         if acc.get("exhausted_date") == td:
             return False
+        # 升级批1（P0 防重放）：token_unsaved / account_risk / session_dead 达标
+        # 的账号停止派发（面板扫码重登成功后清除这些标记）。
+        try:
+            try:
+                import refresh_guard as _rg
+            except ImportError:
+                _d = os.path.dirname(os.path.abspath(__file__))
+                if _d not in sys.path:
+                    sys.path.insert(0, _d)
+                import refresh_guard as _rg
+            if _rg.is_blocked(s.name):
+                return False
+        except Exception:
+            pass
         if model and model_blocked(s.name, model):
             return False
         if _circuit_acc_open(s.name):
@@ -1329,6 +1499,23 @@ def resolve_name(target, candidates):
 # ----------------------------------------------------------------------------
 # SSE 流转发与聚合
 # ----------------------------------------------------------------------------
+def _jwt_expiring(tok, skew=60):
+    """判断 access token 是否已到期/临近到期（按其 JWT exp，提前 skew 秒生效）。
+
+    此前会话层只按「缓存 30 分钟」判断，JWT 实际有效期短于 30 分钟时，
+    会把已过期的令牌继续发给上游直接吃 401。解析失败时按未过期处理。
+    """
+    try:
+        part = tok.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        import base64 as _b64
+        d = json.loads(_b64.urlsafe_b64decode(part))
+        exp = float(d.get("exp") or 0)
+        return exp > 0 and time.time() >= exp - skew
+    except Exception:
+        return False
+
+
 def forward_stream(at, payload_body):
     """转发到官方流式接口，返回 (http, raw_response_obj)"""
     req = urllib.request.Request(CHAT_URL, data=payload_body, method="POST")
@@ -1336,6 +1523,29 @@ def forward_stream(at, payload_body):
     req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "text/event-stream")
     return urllib.request.urlopen(req, timeout=300)
+
+
+def _forward_with_auth_retry(session, at, payload_body):
+    """带上游 401/403 单次强刷重试的转发。
+
+    AT 被上游拒绝（吊销/缓存陈旧/提前过期）时，丢弃缓存并强制刷新一次再试；
+    第二次仍被 401/403 则打上标记抛回，由 _handle 换下一账号而不是直接失败。
+    """
+    try:
+        return forward_stream(at, payload_body)
+    except urllib.error.HTTPError as e:
+        if e.code not in (401, 403):
+            raise
+        sys.stderr.write("⚠️ %s 上游 %s，丢弃缓存令牌并强制刷新后重试一次\n"
+                         % (session.name, e.code))
+        session.invalidate_access_token()
+        at2 = session.get_access_token()   # 失败时抛 TokenAuthError/TokenNetworkError，外层换号
+        try:
+            return forward_stream(at2, payload_body)
+        except urllib.error.HTTPError as e2:
+            if e2.code in (401, 403):
+                e2._wb_reauth_failed = True
+            raise
 
 
 def aggregate_stream(resp):
@@ -2328,9 +2538,10 @@ def _handle(self, req_body):
             try:
                 at = session.get_access_token()
             except TokenAuthError as e:
-                # 令牌确已失效：标记耗尽（等人工更新令牌后 reset/check 恢复）
-                sys.stderr.write("⚠️ %s，跳过该账号并标记耗尽\n" % e)
-                mark_exhausted(session.name)
+                # 升级批1：令牌确已失效不再整日标记「额度耗尽」（那是错误语义，
+                # 且会把可救账号从巡检视野里藏起来）；仅本次跳过该账号，
+                # 是否停用由 refresh_guard 的 session_dead 计数阈值裁决。
+                sys.stderr.write("⚠️ %s，跳过该账号\n" % e)
                 continue
             except TokenNetworkError as e:
                 # B4: 网络抖动只跳过本次请求，不把健康账号下线一整天。
@@ -2345,8 +2556,14 @@ def _handle(self, req_body):
                 mark_exhausted(session.name)
                 continue
             try:
-                resp = forward_stream(at, payload)
+                resp = _forward_with_auth_retry(session, at, payload)
             except urllib.error.HTTPError as e:
+                if getattr(e, "_wb_reauth_failed", False) and e.code in (401, 403):
+                    # 强刷后仍被上游拒绝：说明该账号令牌确已不可用，换下一账号
+                    sys.stderr.write("⚠️ %s 强刷后仍被上游 %s，跳过该账号\n"
+                                     % (session.name, e.code))
+                    _record_circuit_fail(session.name, self._ctx["model"])
+                    continue
                 err_text = ""
                 try:
                     err_text = e.read().decode("utf-8", "replace")
@@ -2385,7 +2602,7 @@ def _handle(self, req_body):
                                          % (session.name, self._ctx["model"], SOFT_COOLDOWN_SECONDS))
                         continue
                     # 402/额度类错误：区分账号级（积分耗尽）与模型级（模型日额度耗尽）
-                    ok_c, credits, _ = query_credits(cur.get("refresh_token", ""))
+                    ok_c, credits, _ = query_credits(cur.get("refresh_token", ""), account=session.name)
                     if ok_c and credits is not None and credits <= 0:
                         mark_exhausted(session.name)
                         sys.stderr.write("🔁 %s 可用积分耗尽（余额0确认），整号切换\n" % session.name)
@@ -2402,6 +2619,15 @@ def _handle(self, req_body):
                     _record_circuit_fail(session.name, self._ctx["model"])
                 self._err(e.code, err_text[:500] or ("HTTP %s" % e.code))
                 return
+            except TokenAuthError as e:
+                # 401/403 强刷时令牌刷新被拒：跳过该账号（判罚交给 refresh_guard）
+                sys.stderr.write("⚠️ %s，跳过该账号\n" % e)
+                continue
+            except TokenNetworkError as e:
+                # 401/403 强刷时网络失败：只跳过本次
+                sys.stderr.write("⚠️ %s，本次跳过（不标记耗尽）\n" % e)
+                _record_circuit_fail(session.name, self._ctx["model"])
+                continue
             except Exception as e:
                 # 网络层瞬断（如大请求体 TLS EOF）：未向客户端输出任何内容，安全重试下一账号
                 # 项2: 网络类失败计入熔断计数（修正②）
@@ -2579,7 +2805,7 @@ def cmd_check(args):
         if a.get("exhausted_date") == td and not args.force:
             print(f"⏭️ {a.get('name')}: 今日已标记耗尽（--force 可强制查询）")
             continue
-        ok, total, new_rt = query_credits(a.get("refresh_token"))
+        ok, total, new_rt = query_credits(a.get("refresh_token"), account=a.get("name"))
         if new_rt:
             persist_rotation(a, new_rt)
         if ok:

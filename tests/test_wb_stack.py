@@ -1561,3 +1561,683 @@ def test_payload_limit_clamped_and_413(rot, monkeypatch):
     assert h.status == 413
     assert "payload_too_large" in h.wfile.getvalue().decode("utf-8")
 
+
+
+# ==========================================================================
+# 升级批1（P0）：RT 防重放保活 + 扫码救号 新增用例
+# 覆盖：并发单飞复用 / CAS 采纳新 RT / pending 崩溃 / unsaved 停用 /
+#       四类错误分类矩阵与计数 / 巡检候选集 / 重登闭环与热加载
+# ==========================================================================
+import contextlib
+import platform
+import threading
+import time as _time_mod
+
+
+def _rg_mod():
+    """导入共享刷新防重放模块（与 rotator/manager 同一份源码）。"""
+    p = os.path.join(ROOT, "wb-rotator")
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    import refresh_guard
+    return refresh_guard
+
+
+def test_refresh_singleflight_concurrent_replay(rot, monkeypatch):
+    """并发重放：3 线程同刻刷新同一账号同一 RT，上游只收到一次提交，其余复用结果"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    rg.reset_account("单飞号")
+    _write_pool(rot, [{"name": "单飞号", "refresh_token": "rt-sf-1", "priority": 1}])
+    calls, lock = [], threading.Lock()
+
+    def fake_raw(rt):
+        with lock:
+            calls.append(rt)
+        _time_mod.sleep(0.2)
+        return True, "at-sf", "rt-sf-2", "ok", 200, {"code": 0, "data": {"expiresIn": 3600}}
+
+    monkeypatch.setattr(rot, "_raw_refresh_rt", fake_raw)
+    results = []
+
+    def worker():
+        results.append(rot.refresh_access_token_ex("rt-sf-1", account="单飞号"))
+
+    ts = [threading.Thread(target=worker) for _ in range(3)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert calls == ["rt-sf-1"]                       # 上游只收到一次旧 RT
+    assert len(results) == 3
+    assert all(r[0] and r[1] == "at-sf" and r[2] == "rt-sf-2" for r in results)
+    assert rot.find_account("单飞号")["refresh_token"] == "rt-sf-2"
+
+
+def test_refresh_cas_adopts_rotated_rt(rot, monkeypatch):
+    """CAS 采纳：锁内重读发现 RT 已被轮换时，旧 RT 绝不发出"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    rg.reset_account("CAS号")
+    _write_pool(rot, [{"name": "CAS号", "refresh_token": "rt-cas-new", "priority": 1}])
+    seen = []
+
+    def fake_raw(rt):
+        seen.append(rt)
+        return True, "at-cas", "rt-cas-next", "ok", 200, {"code": 0, "data": {}}
+
+    monkeypatch.setattr(rot, "_raw_refresh_rt", fake_raw)
+    ok, at, new_rt, msg, kind = rot.refresh_access_token_ex("rt-cas-old", account="CAS号")
+    assert ok and at == "at-cas"
+    assert seen == ["rt-cas-new"]                    # 旧 RT 未外发
+    assert rot.find_account("CAS号")["refresh_token"] == "rt-cas-next"
+
+
+def test_pending_crash_requires_review_then_retry_after_30min(rot, monkeypatch):
+    """Pending 崩溃：残留记录 30 分钟内不自动刷（待核实），满 30 分钟允许再试一次"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    rg.reset_account("待核实号")
+    _write_pool(rot, [{"name": "待核实号", "refresh_token": "rt-pend-1", "priority": 1}])
+    rg.set_pending("待核实号", "rt-pend-1")   # 模拟刷新请求已发出、落盘前进程崩溃
+    calls = []
+
+    def fake_raw(rt):
+        calls.append(rt)
+        return True, "at-p", "rt-pend-2", "ok", 200, {"code": 0, "data": {}}
+
+    monkeypatch.setattr(rot, "_raw_refresh_rt", fake_raw)
+    ok, at, nrt, msg, kind = rot.refresh_access_token_ex("rt-pend-1", account="待核实号")
+    assert not ok and "pending" in msg and calls == []
+    assert rg.pending_remaining("待核实号") > 0
+    # 人工把 pending 时间拨回 31 分钟前：允许刷新一次
+    with rg._state_lock:
+        p = rg._read_json(rg._pending_path())
+        p[rg._acc_key("待核实号")]["at"] -= 31 * 60
+        rg._atomic_write_json(rg._pending_path(), p)
+    assert rg.pending_remaining("待核实号") == 0
+    ok2, at2, nrt2, msg2, kind2 = rot.refresh_access_token_ex("rt-pend-1", account="待核实号")
+    assert ok2 and calls == ["rt-pend-1"]
+    assert rg.get_pending("待核实号") is None
+
+
+def test_unsaved_rotation_blocks_dispatch_and_old_rt(rot, monkeypatch):
+    """Unsaved 停用：刷新成功但落盘失败 → token_unsaved、停派发、旧 RT 不再被使用"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    rg.reset_account("未落盘号")
+    _write_pool(rot, [{"name": "未落盘号", "refresh_token": "rt-uns-1", "priority": 1}])
+    calls = []
+
+    def fake_raw(rt):
+        calls.append(rt)
+        return True, "at-u", "rt-uns-2", "ok", 200, {"code": 0, "data": {}}
+
+    def boom(acc, new_rt, expires_at=0):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(rot, "_raw_refresh_rt", fake_raw)
+    monkeypatch.setattr(rot, "persist_rotation", boom)
+    ok, at, nrt, msg, kind = rot.refresh_access_token_ex("rt-uns-1", account="未落盘号")
+    assert not ok and "token_unsaved" in msg and kind == "auth"
+    assert rg.get_account_state("未落盘号").get("token_unsaved") is True
+    assert rg.is_blocked("未落盘号")
+    ok2, *_ = rot.refresh_access_token_ex("rt-uns-1", account="未落盘号")
+    assert not ok2 and calls == ["rt-uns-1"]      # 不拿旧 RT 再试
+
+    class _Sess:
+        name = "未落盘号"
+    assert rot.pick_available_session([_Sess()]) is None   # 选号器跳过
+
+
+def test_refresh_error_classification_matrix(rot, monkeypatch):
+    """分类矩阵：transient / throttle / session_dead / account_risk 的状态与计数动作"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    # 分类器口径
+    assert rg.classify_refresh_error(http_code=503, body={})[0] == "transient"
+    assert rg.classify_refresh_error(http_code=429, body={})[0] == "throttle"
+    assert rg.classify_refresh_error(http_code=200, body={"code": 6020, "msg": "busy"})[0] == "throttle"
+    assert rg.classify_refresh_error(http_code=200, body={"code": 12153, "msg": "invalid_grant"})[0] == "session_dead"
+    assert rg.classify_refresh_error(http_code=401, body={"msg": "token_revoked"})[0] == "session_dead"
+    assert rg.classify_refresh_error(http_code=200, body={"code": 11140, "msg": "restricted"})[0] == "account_risk"
+    assert rg.classify_refresh_error(http_code=None, body=None, exc_text="timed out")[0] == "transient"
+
+    # transient：指数退避 60s 起，不改状态、不计数
+    rg.reset_account("矩阵瞬时")
+    _write_pool(rot, [{"name": "矩阵瞬时", "refresh_token": "rt-t", "priority": 1}])
+    monkeypatch.setattr(rot, "_raw_refresh_rt", lambda rt: (False, "", "", "HTTP 503", 503, {}))
+    ok, *_r, kind = rot.refresh_access_token_ex("rt-t", account="矩阵瞬时")
+    assert not ok and kind == "network"
+    st = rg.get_account_state("矩阵瞬时")
+    assert st.get("backoff_seconds") == 60 and st.get("session_dead_count", 0) == 0
+    assert st.get("next_refresh_at", 0) > _time_mod.time() + 30
+    assert rot.find_account("矩阵瞬时")["refresh_token"] == "rt-t"
+
+    # throttle：至少 300s，不改状态
+    rg.reset_account("矩阵节流")
+    _write_pool(rot, [{"name": "矩阵节流", "refresh_token": "rt-th", "priority": 1}])
+    monkeypatch.setattr(rot, "_raw_refresh_rt",
+                        lambda rt: (False, "", "", "code=6020 busy", 200, {"code": 6020, "msg": "busy"}))
+    ok, *_r, kind = rot.refresh_access_token_ex("rt-th", account="矩阵节流")
+    assert not ok and kind == "throttle"
+    st = rg.get_account_state("矩阵节流")
+    assert st.get("next_refresh_at", 0) >= _time_mod.time() + 290
+    assert st.get("session_dead_count", 0) == 0
+
+    # account_risk：标记受限、不计数、不转 error
+    rg.reset_account("矩阵受限")
+    _write_pool(rot, [{"name": "矩阵受限", "refresh_token": "rt-r", "priority": 1}])
+    monkeypatch.setattr(rot, "_raw_refresh_rt",
+                        lambda rt: (False, "", "", "code=11140 restricted", 200, {"code": 11140, "msg": "restricted"}))
+    ok, *_r, kind = rot.refresh_access_token_ex("rt-r", account="矩阵受限")
+    assert not ok and kind == "risk"
+    assert rg.get_account_state("矩阵受限").get("account_risk") is True
+    assert rg.get_account_state("矩阵受限").get("session_dead_count", 0) == 0
+    assert rg.is_blocked("矩阵受限")
+
+    # session_dead：连撞 3 次才阻断
+    rg.reset_account("矩阵死号")
+    _write_pool(rot, [{"name": "矩阵死号", "refresh_token": "rt-d", "priority": 1}])
+    monkeypatch.setattr(rot, "_raw_refresh_rt",
+                        lambda rt: (False, "", "", "code=12153 invalid_grant", 200, {"code": 12153, "msg": "invalid_grant"}))
+    for i in range(3):
+        ok, *_r, kind = rot.refresh_access_token_ex("rt-d", account="矩阵死号")
+        assert not ok and kind == "auth"
+        assert rg.get_account_state("矩阵死号").get("session_dead_count") == i + 1
+        assert rg.is_blocked("矩阵死号") is (i == 2)
+
+    # 成功清零：已有 2 次计数，刷新成功 → 计数归零
+    rg.reset_account("矩阵清零")
+    _write_pool(rot, [{"name": "矩阵清零", "refresh_token": "rt-c", "priority": 1}])
+    rg.bump_session_dead("矩阵清零")
+    rg.bump_session_dead("矩阵清零")
+    monkeypatch.setattr(rot, "_raw_refresh_rt",
+                        lambda rt: (True, "at-c", "rt-c2", "ok", 200, {"code": 0, "data": {"expiresIn": 60}}))
+    ok, *_r, kind = rot.refresh_access_token_ex("rt-c", account="矩阵清零")
+    assert ok and kind == "ok"
+    assert rg.get_account_state("矩阵清零").get("session_dead_count") == 0
+
+
+def test_quota_refresh_candidates_include_error_exclude_disabled(mgr):
+    """巡检候选集：error 包含、disabled 排除；签到仍只含 active"""
+    db = mgr["db"]
+    for a in db.list_accounts():
+        db.update_account(a["id"], status="disabled")
+    a1 = db.add_account("巡检error号", "", "t-e", 1)
+    a2 = db.add_account("巡检disabled号", "", "t-d", 2)
+    a3 = db.add_account("巡检active号", "", "t-a", 3)
+    db.update_account(a1, status="error")
+    db.update_account(a2, status="disabled")
+    names = [a["name"] for a in db.list_quota_refresh_accounts()]
+    assert "巡检error号" in names and "巡检active号" in names
+    assert "巡检disabled号" not in names
+    assert [a["name"] for a in db.list_accounts(include_disabled=False)] == ["巡检active号"]
+
+
+def test_manager_refresh_cas_persists_expiry_and_gateway(mgr, monkeypatch):
+    """manager 侧防重放：CAS 采纳网关最新 RT、落盘 expiresIn、同步网关"""
+    db, sch = mgr["db"], mgr["sch"]
+    monkeypatch.setenv("WB_ROTATOR_HOME", mgr["rot_home"])
+    path = os.path.join(mgr["rot_home"], "accounts.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"accounts": [{"name": "守卫甲", "refresh_token": "rt-gw-new",
+                                 "priority": 1, "exhausted_date": ""}]}, f, ensure_ascii=False)
+    aid = db.add_account("守卫甲", "", "rt-db-old", 1)
+    rg = _rg_mod()
+    rg.reset_account("守卫甲")
+    seen = {}
+
+    def fake_ex(rt):
+        seen["rt"] = rt
+        return True, "at-g", "rt-gw-next", "ok", 200, {"code": 0, "data": {"expiresIn": 3600}}
+
+    def fake_sync(name, new_rt):
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        for a in raw["accounts"]:
+            if a["name"] == name:
+                a["refresh_token"] = new_rt
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(raw, f, ensure_ascii=False)
+        return True
+
+    monkeypatch.setattr(sch.wb, "refresh_access_token_ex", fake_ex)
+    monkeypatch.setattr(sch.wb, "query_quota_at", lambda at: {
+        "ok": True, "available": 12.0, "granted": None, "used": None,
+        "expire_at": None, "days_left": None, "msg": "ok", "new_rt": ""})
+    monkeypatch.setattr(sch.gateway_sync, "sync_gateway_rt", fake_sync)
+    sch._refresh_one_quota(db.get_account(aid))
+    assert seen["rt"] == "rt-gw-new"                  # CAS：不发 DB 里的旧 RT
+    row = db.get_account(aid)
+    assert row["token"] == "rt-gw-next"
+    assert row["token_expires_at"] > _time_mod.time() + 3000
+    assert row["token_refreshed_at"] > 0
+    assert row["status"] == "active" and row["reauth_needed"] == 0
+    assert row["quota_total"] == 12.0
+    with open(path, encoding="utf-8") as f:
+        assert json.load(f)["accounts"][0]["refresh_token"] == "rt-gw-next"
+
+
+def test_reauth_closure_updates_and_stops_on_uid_mismatch(mgr, monkeypatch):
+    """扫码救号闭环：异 user_id 停下不覆盖；同 user_id 更新、清全部标记、同步网关"""
+    db, main = mgr["db"], mgr["main"]
+    monkeypatch.setenv("WB_ROTATOR_HOME", mgr["rot_home"])
+    path = os.path.join(mgr["rot_home"], "accounts.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"accounts": [{"name": "死号甲", "refresh_token": "rt-dead", "priority": 1,
+                                 "exhausted_date": "2026-12-29", "disabled": False}]}, f, ensure_ascii=False)
+
+    @contextlib.contextmanager
+    def fake_lock():
+        yield path
+
+    monkeypatch.setattr(main.gateway_sync, "gateway_file_lock", fake_lock)
+    aid = db.add_account("死号甲", "uid-1", "rt-dead", 1)
+    db.update_account(aid, status="error", reauth_needed=1, session_dead_count=3)
+    rg = _rg_mod()
+    rg.reset_account("死号甲")
+    for _ in range(3):
+        rg.bump_session_dead("死号甲")
+    rg.mark_unsaved("死号甲", "boom")
+    assert rg.is_blocked("死号甲")
+    n_before = len(db.list_accounts())
+
+    # 异 user_id：停下报错，不新建、不覆盖、不写网关
+    with pytest.raises(ValueError):
+        main._import_oauth_account({
+            "realm": "cn", "refresh_token": "rt-other", "target_account_id": aid,
+            "priority": 1, "profile": {"uid": "uid-2", "nickname": "别的号"}})
+    assert len(db.list_accounts()) == n_before
+    assert db.get_account(aid)["token"] == "rt-dead"
+    with open(path, encoding="utf-8") as f:
+        assert json.load(f)["accounts"][0]["refresh_token"] == "rt-dead"
+
+    # 同名异 user_id（非 target 路径）：同样停下，不静默覆盖
+    with pytest.raises(ValueError):
+        main._import_oauth_account({
+            "realm": "cn", "refresh_token": "rt-other", "priority": 1,
+            "profile": {"uid": "uid-999", "nickname": "死号甲"}})
+    assert len(db.list_accounts()) == n_before
+
+    # 同 user_id：更新既有账号、清状态、同步网关
+    res = main._import_oauth_account({
+        "realm": "cn", "refresh_token": "rt-fresh", "target_account_id": aid,
+        "priority": 1, "profile": {"uid": "uid-1", "nickname": "死号甲"}})
+    assert res["panel"] == "updated" and res["panel_id"] == aid and res["gateway"] == "updated"
+    assert len(db.list_accounts()) == n_before          # 未新建
+    row = db.get_account(aid)
+    assert row["token"] == "rt-fresh" and row["status"] == "active"
+    assert row["reauth_needed"] == 0 and row["session_dead_count"] == 0
+    assert not row["refresh_error"]
+    with open(path, encoding="utf-8") as f:
+        pool = json.load(f)["accounts"]
+    assert pool[0]["refresh_token"] == "rt-fresh" and pool[0]["exhausted_date"] == ""
+    assert rg.is_blocked("死号甲") is False
+    assert rg.get_pending("死号甲") is None
+
+
+def test_reauth_hot_reload_rotator_uses_new_rt_without_restart(rot, monkeypatch):
+    """热加载免重启：accounts.json 换新 RT 后，同一 AccountSession 立即弃旧 AT 重取"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    rg.reset_account("热载号")
+    _write_pool(rot, [{"name": "热载号", "refresh_token": "rt-hot-1", "priority": 1}])
+    seen, seq = [], {"n": 0}
+
+    def fake_raw(rt):
+        seen.append(rt)
+        seq["n"] += 1
+        if seq["n"] == 1:
+            return True, "at-hot-1", "rt-hot-2", "ok", 200, {"code": 0, "data": {"expiresIn": 3600}}
+        return True, "at-hot-3", "", "ok", 200, {"code": 0, "data": {"expiresIn": 3600}}
+
+    monkeypatch.setattr(rot, "_raw_refresh_rt", fake_raw)
+    s = rot.AccountSession("热载号")
+    assert s.get_access_token() == "at-hot-1"
+    assert s.get_access_token() == "at-hot-1"        # 缓存命中，不再刷新
+    assert seen == ["rt-hot-1"]
+    # 模拟面板扫码重登写入新 RT：不重建会话、不重启容器
+    _write_pool(rot, [{"name": "热载号", "refresh_token": "rt-hot-3", "priority": 1}])
+    assert s.get_access_token() == "at-hot-3"
+    assert seen == ["rt-hot-1", "rt-hot-3"]
+
+
+# ==========================================================================
+# 升级批1（P0）：RT 防重放保活 + 扫码救号 新增用例
+# 覆盖：并发单飞复用 / CAS 采纳新 RT / pending 崩溃 / unsaved 停用 /
+#       四类错误分类矩阵与计数 / 巡检候选集 / 重登闭环与热加载
+# ==========================================================================
+import contextlib
+import platform
+import threading
+import time as _time_mod
+
+
+def _rg_mod():
+    """导入共享刷新防重放模块（与 rotator/manager 同一份源码）。"""
+    p = os.path.join(ROOT, "wb-rotator")
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    import refresh_guard
+    return refresh_guard
+
+
+def test_refresh_singleflight_concurrent_replay(rot, monkeypatch):
+    """并发重放：3 线程同刻刷新同一账号同一 RT，上游只收到一次提交，其余复用结果"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    rg.reset_account("单飞号")
+    _write_pool(rot, [{"name": "单飞号", "refresh_token": "rt-sf-1", "priority": 1}])
+    calls, lock = [], threading.Lock()
+
+    def fake_raw(rt):
+        with lock:
+            calls.append(rt)
+        _time_mod.sleep(0.2)
+        return True, "at-sf", "rt-sf-2", "ok", 200, {"code": 0, "data": {"expiresIn": 3600}}
+
+    monkeypatch.setattr(rot, "_raw_refresh_rt", fake_raw)
+    results = []
+
+    def worker():
+        results.append(rot.refresh_access_token_ex("rt-sf-1", account="单飞号"))
+
+    ts = [threading.Thread(target=worker) for _ in range(3)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert calls == ["rt-sf-1"]                       # 上游只收到一次旧 RT
+    assert len(results) == 3
+    assert all(r[0] and r[1] == "at-sf" and r[2] == "rt-sf-2" for r in results)
+    assert rot.find_account("单飞号")["refresh_token"] == "rt-sf-2"
+
+
+def test_refresh_cas_adopts_rotated_rt(rot, monkeypatch):
+    """CAS 采纳：锁内重读发现 RT 已被轮换时，旧 RT 绝不发出"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    rg.reset_account("CAS号")
+    _write_pool(rot, [{"name": "CAS号", "refresh_token": "rt-cas-new", "priority": 1}])
+    seen = []
+
+    def fake_raw(rt):
+        seen.append(rt)
+        return True, "at-cas", "rt-cas-next", "ok", 200, {"code": 0, "data": {}}
+
+    monkeypatch.setattr(rot, "_raw_refresh_rt", fake_raw)
+    ok, at, new_rt, msg, kind = rot.refresh_access_token_ex("rt-cas-old", account="CAS号")
+    assert ok and at == "at-cas"
+    assert seen == ["rt-cas-new"]                    # 旧 RT 未外发
+    assert rot.find_account("CAS号")["refresh_token"] == "rt-cas-next"
+
+
+def test_pending_crash_requires_review_then_retry_after_30min(rot, monkeypatch):
+    """Pending 崩溃：残留记录 30 分钟内不自动刷（待核实），满 30 分钟允许再试一次"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    rg.reset_account("待核实号")
+    _write_pool(rot, [{"name": "待核实号", "refresh_token": "rt-pend-1", "priority": 1}])
+    rg.set_pending("待核实号", "rt-pend-1")   # 模拟刷新请求已发出、落盘前进程崩溃
+    calls = []
+
+    def fake_raw(rt):
+        calls.append(rt)
+        return True, "at-p", "rt-pend-2", "ok", 200, {"code": 0, "data": {}}
+
+    monkeypatch.setattr(rot, "_raw_refresh_rt", fake_raw)
+    ok, at, nrt, msg, kind = rot.refresh_access_token_ex("rt-pend-1", account="待核实号")
+    assert not ok and "pending" in msg and calls == []
+    assert rg.pending_remaining("待核实号") > 0
+    # 人工把 pending 时间拨回 31 分钟前：允许刷新一次
+    with rg._state_lock:
+        p = rg._read_json(rg._pending_path())
+        p[rg._acc_key("待核实号")]["at"] -= 31 * 60
+        rg._atomic_write_json(rg._pending_path(), p)
+    assert rg.pending_remaining("待核实号") == 0
+    ok2, at2, nrt2, msg2, kind2 = rot.refresh_access_token_ex("rt-pend-1", account="待核实号")
+    assert ok2 and calls == ["rt-pend-1"]
+    assert rg.get_pending("待核实号") is None
+
+
+def test_unsaved_rotation_blocks_dispatch_and_old_rt(rot, monkeypatch):
+    """Unsaved 停用：刷新成功但落盘失败 → token_unsaved、停派发、旧 RT 不再被使用"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    rg.reset_account("未落盘号")
+    _write_pool(rot, [{"name": "未落盘号", "refresh_token": "rt-uns-1", "priority": 1}])
+    calls = []
+
+    def fake_raw(rt):
+        calls.append(rt)
+        return True, "at-u", "rt-uns-2", "ok", 200, {"code": 0, "data": {}}
+
+    def boom(acc, new_rt, expires_at=0):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(rot, "_raw_refresh_rt", fake_raw)
+    monkeypatch.setattr(rot, "persist_rotation", boom)
+    ok, at, nrt, msg, kind = rot.refresh_access_token_ex("rt-uns-1", account="未落盘号")
+    assert not ok and "token_unsaved" in msg and kind == "auth"
+    assert rg.get_account_state("未落盘号").get("token_unsaved") is True
+    assert rg.is_blocked("未落盘号")
+    ok2, *_ = rot.refresh_access_token_ex("rt-uns-1", account="未落盘号")
+    assert not ok2 and calls == ["rt-uns-1"]      # 不拿旧 RT 再试
+
+    class _Sess:
+        name = "未落盘号"
+    assert rot.pick_available_session([_Sess()]) is None   # 选号器跳过
+
+
+def test_refresh_error_classification_matrix(rot, monkeypatch):
+    """分类矩阵：transient / throttle / session_dead / account_risk 的状态与计数动作"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    # 分类器口径
+    assert rg.classify_refresh_error(http_code=503, body={})[0] == "transient"
+    assert rg.classify_refresh_error(http_code=429, body={})[0] == "throttle"
+    assert rg.classify_refresh_error(http_code=200, body={"code": 6020, "msg": "busy"})[0] == "throttle"
+    assert rg.classify_refresh_error(http_code=200, body={"code": 12153, "msg": "invalid_grant"})[0] == "session_dead"
+    assert rg.classify_refresh_error(http_code=401, body={"msg": "token_revoked"})[0] == "session_dead"
+    assert rg.classify_refresh_error(http_code=200, body={"code": 11140, "msg": "restricted"})[0] == "account_risk"
+    assert rg.classify_refresh_error(http_code=None, body=None, exc_text="timed out")[0] == "transient"
+
+    # transient：指数退避 60s 起，不改状态、不计数
+    rg.reset_account("矩阵瞬时")
+    _write_pool(rot, [{"name": "矩阵瞬时", "refresh_token": "rt-t", "priority": 1}])
+    monkeypatch.setattr(rot, "_raw_refresh_rt", lambda rt: (False, "", "", "HTTP 503", 503, {}))
+    ok, *_r, kind = rot.refresh_access_token_ex("rt-t", account="矩阵瞬时")
+    assert not ok and kind == "network"
+    st = rg.get_account_state("矩阵瞬时")
+    assert st.get("backoff_seconds") == 60 and st.get("session_dead_count", 0) == 0
+    assert st.get("next_refresh_at", 0) > _time_mod.time() + 30
+    assert rot.find_account("矩阵瞬时")["refresh_token"] == "rt-t"
+
+    # throttle：至少 300s，不改状态
+    rg.reset_account("矩阵节流")
+    _write_pool(rot, [{"name": "矩阵节流", "refresh_token": "rt-th", "priority": 1}])
+    monkeypatch.setattr(rot, "_raw_refresh_rt",
+                        lambda rt: (False, "", "", "code=6020 busy", 200, {"code": 6020, "msg": "busy"}))
+    ok, *_r, kind = rot.refresh_access_token_ex("rt-th", account="矩阵节流")
+    assert not ok and kind == "throttle"
+    st = rg.get_account_state("矩阵节流")
+    assert st.get("next_refresh_at", 0) >= _time_mod.time() + 290
+    assert st.get("session_dead_count", 0) == 0
+
+    # account_risk：标记受限、不计数、不转 error
+    rg.reset_account("矩阵受限")
+    _write_pool(rot, [{"name": "矩阵受限", "refresh_token": "rt-r", "priority": 1}])
+    monkeypatch.setattr(rot, "_raw_refresh_rt",
+                        lambda rt: (False, "", "", "code=11140 restricted", 200, {"code": 11140, "msg": "restricted"}))
+    ok, *_r, kind = rot.refresh_access_token_ex("rt-r", account="矩阵受限")
+    assert not ok and kind == "risk"
+    assert rg.get_account_state("矩阵受限").get("account_risk") is True
+    assert rg.get_account_state("矩阵受限").get("session_dead_count", 0) == 0
+    assert rg.is_blocked("矩阵受限")
+
+    # session_dead：连撞 3 次才阻断
+    rg.reset_account("矩阵死号")
+    _write_pool(rot, [{"name": "矩阵死号", "refresh_token": "rt-d", "priority": 1}])
+    monkeypatch.setattr(rot, "_raw_refresh_rt",
+                        lambda rt: (False, "", "", "code=12153 invalid_grant", 200, {"code": 12153, "msg": "invalid_grant"}))
+    for i in range(3):
+        ok, *_r, kind = rot.refresh_access_token_ex("rt-d", account="矩阵死号")
+        assert not ok and kind == "auth"
+        assert rg.get_account_state("矩阵死号").get("session_dead_count") == i + 1
+        assert rg.is_blocked("矩阵死号") is (i == 2)
+
+    # 成功清零：已有 2 次计数，刷新成功 → 计数归零
+    rg.reset_account("矩阵清零")
+    _write_pool(rot, [{"name": "矩阵清零", "refresh_token": "rt-c", "priority": 1}])
+    rg.bump_session_dead("矩阵清零")
+    rg.bump_session_dead("矩阵清零")
+    monkeypatch.setattr(rot, "_raw_refresh_rt",
+                        lambda rt: (True, "at-c", "rt-c2", "ok", 200, {"code": 0, "data": {"expiresIn": 60}}))
+    ok, *_r, kind = rot.refresh_access_token_ex("rt-c", account="矩阵清零")
+    assert ok and kind == "ok"
+    assert rg.get_account_state("矩阵清零").get("session_dead_count") == 0
+
+
+def test_quota_refresh_candidates_include_error_exclude_disabled(mgr):
+    """巡检候选集：error 包含、disabled 排除；签到仍只含 active"""
+    db = mgr["db"]
+    for a in db.list_accounts():
+        db.update_account(a["id"], status="disabled")
+    a1 = db.add_account("巡检error号", "", "t-e", 1)
+    a2 = db.add_account("巡检disabled号", "", "t-d", 2)
+    a3 = db.add_account("巡检active号", "", "t-a", 3)
+    db.update_account(a1, status="error")
+    db.update_account(a2, status="disabled")
+    names = [a["name"] for a in db.list_quota_refresh_accounts()]
+    assert "巡检error号" in names and "巡检active号" in names
+    assert "巡检disabled号" not in names
+    assert [a["name"] for a in db.list_accounts(include_disabled=False)] == ["巡检active号"]
+
+
+def test_manager_refresh_cas_persists_expiry_and_gateway(mgr, monkeypatch):
+    """manager 侧防重放：CAS 采纳网关最新 RT、落盘 expiresIn、同步网关"""
+    db, sch = mgr["db"], mgr["sch"]
+    monkeypatch.setenv("WB_ROTATOR_HOME", mgr["rot_home"])
+    path = os.path.join(mgr["rot_home"], "accounts.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"accounts": [{"name": "守卫甲", "refresh_token": "rt-gw-new",
+                                 "priority": 1, "exhausted_date": ""}]}, f, ensure_ascii=False)
+    aid = db.add_account("守卫甲", "", "rt-db-old", 1)
+    rg = _rg_mod()
+    rg.reset_account("守卫甲")
+    seen = {}
+
+    def fake_ex(rt):
+        seen["rt"] = rt
+        return True, "at-g", "rt-gw-next", "ok", 200, {"code": 0, "data": {"expiresIn": 3600}}
+
+    def fake_sync(name, new_rt):
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        for a in raw["accounts"]:
+            if a["name"] == name:
+                a["refresh_token"] = new_rt
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(raw, f, ensure_ascii=False)
+        return True
+
+    monkeypatch.setattr(sch.wb, "refresh_access_token_ex", fake_ex)
+    monkeypatch.setattr(sch.wb, "query_quota_at", lambda at: {
+        "ok": True, "available": 12.0, "granted": None, "used": None,
+        "expire_at": None, "days_left": None, "msg": "ok", "new_rt": ""})
+    monkeypatch.setattr(sch.gateway_sync, "sync_gateway_rt", fake_sync)
+    sch._refresh_one_quota(db.get_account(aid))
+    assert seen["rt"] == "rt-gw-new"                  # CAS：不发 DB 里的旧 RT
+    row = db.get_account(aid)
+    assert row["token"] == "rt-gw-next"
+    assert row["token_expires_at"] > _time_mod.time() + 3000
+    assert row["token_refreshed_at"] > 0
+    assert row["status"] == "active" and row["reauth_needed"] == 0
+    assert row["quota_total"] == 12.0
+    with open(path, encoding="utf-8") as f:
+        assert json.load(f)["accounts"][0]["refresh_token"] == "rt-gw-next"
+
+
+def test_reauth_closure_updates_and_stops_on_uid_mismatch(mgr, monkeypatch):
+    """扫码救号闭环：异 user_id 停下不覆盖；同 user_id 更新、清全部标记、同步网关"""
+    db, main = mgr["db"], mgr["main"]
+    monkeypatch.setenv("WB_ROTATOR_HOME", mgr["rot_home"])
+    path = os.path.join(mgr["rot_home"], "accounts.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"accounts": [{"name": "死号甲", "refresh_token": "rt-dead", "priority": 1,
+                                 "exhausted_date": "2026-12-29", "disabled": False}]}, f, ensure_ascii=False)
+
+    @contextlib.contextmanager
+    def fake_lock():
+        yield path
+
+    monkeypatch.setattr(main.gateway_sync, "gateway_file_lock", fake_lock)
+    aid = db.add_account("死号甲", "uid-1", "rt-dead", 1)
+    db.update_account(aid, status="error", reauth_needed=1, session_dead_count=3)
+    rg = _rg_mod()
+    rg.reset_account("死号甲")
+    for _ in range(3):
+        rg.bump_session_dead("死号甲")
+    rg.mark_unsaved("死号甲", "boom")
+    assert rg.is_blocked("死号甲")
+    n_before = len(db.list_accounts())
+
+    # 异 user_id：停下报错，不新建、不覆盖、不写网关
+    with pytest.raises(ValueError):
+        main._import_oauth_account({
+            "realm": "cn", "refresh_token": "rt-other", "target_account_id": aid,
+            "priority": 1, "profile": {"uid": "uid-2", "nickname": "别的号"}})
+    assert len(db.list_accounts()) == n_before
+    assert db.get_account(aid)["token"] == "rt-dead"
+    with open(path, encoding="utf-8") as f:
+        assert json.load(f)["accounts"][0]["refresh_token"] == "rt-dead"
+
+    # 同名异 user_id（非 target 路径）：同样停下，不静默覆盖
+    with pytest.raises(ValueError):
+        main._import_oauth_account({
+            "realm": "cn", "refresh_token": "rt-other", "priority": 1,
+            "profile": {"uid": "uid-999", "nickname": "死号甲"}})
+    assert len(db.list_accounts()) == n_before
+
+    # 同 user_id：更新既有账号、清状态、同步网关
+    res = main._import_oauth_account({
+        "realm": "cn", "refresh_token": "rt-fresh", "target_account_id": aid,
+        "priority": 1, "profile": {"uid": "uid-1", "nickname": "死号甲"}})
+    assert res["panel"] == "updated" and res["panel_id"] == aid and res["gateway"] == "updated"
+    assert len(db.list_accounts()) == n_before          # 未新建
+    row = db.get_account(aid)
+    assert row["token"] == "rt-fresh" and row["status"] == "active"
+    assert row["reauth_needed"] == 0 and row["session_dead_count"] == 0
+    assert not row["refresh_error"]
+    with open(path, encoding="utf-8") as f:
+        pool = json.load(f)["accounts"]
+    assert pool[0]["refresh_token"] == "rt-fresh" and pool[0]["exhausted_date"] == ""
+    assert rg.is_blocked("死号甲") is False
+    assert rg.get_pending("死号甲") is None
+
+
+def test_reauth_hot_reload_rotator_uses_new_rt_without_restart(rot, monkeypatch):
+    """热加载免重启：accounts.json 换新 RT 后，同一 AccountSession 立即弃旧 AT 重取"""
+    monkeypatch.setenv("WB_ROTATOR_HOME", rot._test_home)
+    rg = _rg_mod()
+    rg.reset_account("热载号")
+    _write_pool(rot, [{"name": "热载号", "refresh_token": "rt-hot-1", "priority": 1}])
+    seen, seq = [], {"n": 0}
+
+    def fake_raw(rt):
+        seen.append(rt)
+        seq["n"] += 1
+        if seq["n"] == 1:
+            return True, "at-hot-1", "rt-hot-2", "ok", 200, {"code": 0, "data": {"expiresIn": 3600}}
+        return True, "at-hot-3", "", "ok", 200, {"code": 0, "data": {"expiresIn": 3600}}
+
+    monkeypatch.setattr(rot, "_raw_refresh_rt", fake_raw)
+    s = rot.AccountSession("热载号")
+    assert s.get_access_token() == "at-hot-1"
+    assert s.get_access_token() == "at-hot-1"        # 缓存命中，不再刷新
+    assert seen == ["rt-hot-1"]
+    # 模拟面板扫码重登写入新 RT：不重建会话、不重启容器
+    _write_pool(rot, [{"name": "热载号", "refresh_token": "rt-hot-3", "priority": 1}])
+    assert s.get_access_token() == "at-hot-3"
+    assert seen == ["rt-hot-1", "rt-hot-3"]

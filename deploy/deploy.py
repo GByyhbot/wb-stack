@@ -74,6 +74,7 @@ def build_archive():
         "wb-manager/requirements.txt",
         "wb-rotator/rotator.py",
         "wb-rotator/quota_engine.py",
+        "wb-rotator/refresh_guard.py",
         "deploy/Dockerfile",
         "deploy/Dockerfile.hotfix",
         "deploy/docker-compose.yml",

@@ -74,12 +74,41 @@ def _post(url, token=None, headers=None, payload=None, timeout=DEFAULT_TIMEOUT):
         return -1, {"error": str(e)}
 
 
-def refresh_access_token(refresh_token):
+def _rg():
+    """惰性导入共享刷新防重放模块（wb-rotator/refresh_guard.py）。
+
+    容器内 /app 直接可 import；仓库内回退到 ../wb-rotator。
+    """
+    import os as _os
+    import sys as _sys
+    try:
+        import refresh_guard
+        return refresh_guard
+    except ImportError:
+        pass
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    for cand in (_os.path.join(_os.path.dirname(_os.path.dirname(here)), "wb-rotator"), "/app"):
+        if _os.path.isfile(_os.path.join(cand, "refresh_guard.py")) and cand not in _sys.path:
+            _sys.path.insert(0, cand)
+    import refresh_guard  # noqa: F401
+    return refresh_guard
+
+
+def refresh_access_token(refresh_token, account=None):
     """
     用长效令牌换取接口令牌。
     返回 (ok, access_token, new_refresh_token, message)
     注意：refreshToken 官方会轮换，调用方必须保存返回的 new_refresh_token。
+
+    升级批1（P0 防重放）：能定位到账号名时，刷新走与 rotator 共用的单飞事务
+    （按账号锁 → CAS 采纳最新 RT → pending → 刷新 → 双存储落盘 → 清 pending）；
+    定位不到（离线测试/未知令牌）保持裸刷新兼容。
     """
+    if account is None:
+        account = _resolve_account_by_rt(refresh_token)
+    if account:
+        ok, at, new_rt, msg, _kind = _guarded_refresh_manager(account, refresh_token)
+        return ok, at, new_rt, msg
     headers = {
         "X-Refresh-Token": refresh_token,
         "X-Auth-Refresh-Source": "plugin",
@@ -98,6 +127,222 @@ def refresh_access_token(refresh_token):
     code = body.get("code")
     msg = body.get("msg") or str(body)[:150]
     return False, "", "", "刷新失败 code=%s %s" % (code, msg)
+
+
+def _resolve_account_by_rt(refresh_token):
+    """按 RT 反查账号名（先网关池后面板 DB）；查不到返回 None。"""
+    if not refresh_token:
+        return None
+    try:
+        from . import gateway_sync
+        import json as _json
+        path = gateway_sync.rotator_home() / "accounts.json"
+        with open(path, encoding="utf-8") as f:
+            raw = _json.load(f) or {}
+        accs = raw if isinstance(raw, list) else (raw.get("accounts") or [])
+        for a in accs:
+            if isinstance(a, dict) and a.get("refresh_token") == refresh_token and a.get("name"):
+                return a["name"]
+    except Exception:
+        pass
+    try:
+        from . import db
+        for a in db.list_accounts():
+            if a.get("token") == refresh_token and a.get("name"):
+                return a["name"]
+    except Exception:
+        pass
+    return None
+
+
+def _persist_manager_rotation(name, new_rt, expires_at=0):
+    """守卫事务内落盘：面板 DB + 网关 accounts.json；任一侧失败抛异常 → token_unsaved。"""
+    if not new_rt:
+        return
+    import os as _os
+    import time as _time
+    from . import db, gateway_sync
+    acc = next((a for a in db.list_accounts() if a.get("name") == name), None)
+    if acc:
+        try:
+            db.update_account(acc["id"], token=new_rt,
+                              token_refreshed_at=_time.time(),
+                              token_expires_at=float(expires_at or 0))
+        except Exception as e:
+            raise RuntimeError("面板 DB 落盘失败: %s" % str(e)[:80])
+    try:
+        with gateway_sync.gateway_file_lock() as path:
+            if not path.is_file():
+                return
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f) or {}
+            accs = raw if isinstance(raw, list) else (raw.get("accounts") or [])
+            target = gateway_sync.find_pool_entry(accs, name)
+            if target is None:
+                accs.append({"name": name, "refresh_token": new_rt,
+                             "priority": (acc or {}).get("priority") or 100,
+                             "exhausted_date": "", "disabled": False})
+            else:
+                target["refresh_token"] = new_rt
+            out = accs if isinstance(raw, list) else {"accounts": accs}
+            tmp = str(path) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(out, f, ensure_ascii=False, indent=2)
+            _os.replace(tmp, str(path))
+    except Exception as e:
+        raise RuntimeError("网关 accounts.json 同步失败: %s" % str(e)[:80])
+
+
+def _db_note_refresh_result(name, kind, detail="", count=0):
+    """守卫事务的失败结果同步到面板 DB（session_dead 计数达标转 error）。"""
+    try:
+        from . import db
+        acc = next((a for a in db.list_accounts() if a.get("name") == name), None)
+        if not acc:
+            return
+        if kind == "session_dead":
+            rg = _rg()
+            fields = {"session_dead_count": count, "refresh_error": "session_dead"}
+            if count >= rg.SESSION_DEAD_THRESHOLD:
+                fields.update(status="error", reauth_needed=1)
+            db.update_account(acc["id"], **fields)
+        elif kind == "account_risk":
+            db.update_account(acc["id"], refresh_error="account_risk", reauth_needed=1)
+        elif kind in ("throttle", "transient"):
+            db.update_account(acc["id"], refresh_error=kind)
+    except Exception:
+        pass
+
+
+def _guarded_refresh_manager(account, rt):
+    """manager 侧按账号单飞刷新事务（与 rotator 共用 refresh_guard 的锁与状态文件）。
+
+    返回 (ok, at, new_rt, msg, kind)，kind ∈ {ok, auth, network, throttle, risk}。
+    流程：同进程单飞 → 按账号跨进程锁 → 锁内重读最新 RT(CAS) → 阻断/待核实/退避检查
+    → 写 pending → 刷新 → 双存储落盘 → 清 pending。落盘任一侧失败标 token_unsaved。
+    """
+    import logging
+    import time as _time
+    rg = _rg()
+    log = logging.getLogger("wb-manager.workbuddy_client")
+
+    def _do():
+        name = account
+        try:
+            with rg.account_refresh_lock(name):
+                latest = read_latest_rt(name, fallback="")
+                db_rt = ""
+                try:
+                    from . import db
+                    acc = next((a for a in db.list_accounts() if a.get("name") == name), None)
+                    db_rt = (acc or {}).get("token") or ""
+                except Exception:
+                    pass
+                cur_rt = latest or db_rt
+                if rt and cur_rt and cur_rt != rt:
+                    # CAS：传入 RT 已被别的路径轮换——绝不把旧 RT 发出去
+                    log.info("[manager] %s 刷新 CAS：传入 RT 已被轮换，采纳最新 RT", name)
+                    use_rt = cur_rt
+                else:
+                    use_rt = rt or cur_rt
+                st = rg.get_account_state(name)
+                if rg.is_blocked(name):
+                    if st.get("token_unsaved"):
+                        return False, "", "", "token_unsaved: 轮换未落盘，旧 RT 停用，请扫码重登", "auth"
+                    if st.get("account_risk"):
+                        return False, "", "", "account_risk: 账号受限，待人工复核", "risk"
+                    return False, "", "", "session_dead: 连续失效已停用，请扫码重登", "auth"
+                rem = rg.pending_remaining(name)
+                if rem > 0:
+                    return False, "", "", "pending: 上次刷新未落盘，%ds 后允许复核" % int(rem), "network"
+                if rg.next_refresh_remaining(name) > 0:
+                    return False, "", "", "backoff: 退避中，未到下次可刷时间", "throttle"
+                rg.set_pending(name, use_rt)
+                ok, at, new_rt, msg, status, body = refresh_access_token_ex(use_rt)
+                if ok:
+                    try:
+                        _persist_manager_rotation(name, new_rt or use_rt,
+                                                  rg.expires_at_from_body(body))
+                    except Exception as e:
+                        rg.mark_unsaved(name, str(e))
+                        log.error("账号 %s 刷新成功但落盘失败，标记 token_unsaved: %s", name, str(e)[:100])
+                        return False, "", "", "token_unsaved: %s" % str(e)[:80], "auth"
+                    rg.clear_pending(name)
+                    rg.reset_session_dead(name)
+                    return True, at, new_rt, "ok", "ok"
+                kind, detail = rg.classify_refresh_error(http_code=status, body=body, exc_text=msg)
+                rg.clear_pending(name)
+                if kind == "session_dead":
+                    cnt = rg.bump_session_dead(name)
+                    _db_note_refresh_result(name, kind, detail, cnt)
+                    return False, "", "", "session_dead(count=%d): %s" % (cnt, detail), "auth"
+                if kind == "throttle":
+                    b = rg.backoff_seconds(st.get("backoff_seconds", 0), "throttle")
+                    rg.update_account_state(name, backoff_seconds=b, next_refresh_at=_time.time() + b)
+                    _db_note_refresh_result(name, kind, detail)
+                    return False, "", "", "throttle: %s" % detail, "throttle"
+                if kind == "account_risk":
+                    rg.mark_risk(name, detail)
+                    _db_note_refresh_result(name, kind, detail)
+                    return False, "", "", "account_risk: %s" % detail, "risk"
+                b = rg.backoff_seconds(st.get("backoff_seconds", 0), "transient")
+                rg.update_account_state(name, backoff_seconds=b, next_refresh_at=_time.time() + b)
+                _db_note_refresh_result(name, kind, detail)
+                return False, "", "", "transient: %s" % detail, "network"
+        except rg.LockTimeout as e:
+            return False, "", "", "transient: %s" % e, "network"
+
+    res = rg.run_singleflight(account, rt, _do)
+    return res or (False, "", "", "transient: 并发刷新等待超时", "network")
+
+
+def refresh_access_token_ex(refresh_token):
+    """带错误分类的刷新（升级批1 P0）：返回 (ok, access_token, new_rt, msg, http_code, body)。
+
+    错误分类统一走 refresh_guard.classify_refresh_error，映射见施工令第四节第 5 项：
+    transient / throttle / session_dead / account_risk。
+    """
+    headers = {
+        "X-Refresh-Token": refresh_token,
+        "X-Auth-Refresh-Source": "plugin",
+        "X-Domain": "copilot.tencent.com",
+    }
+    status, body = _post(REFRESH_URL, headers=headers)
+    if status == -1:
+        return False, "", "", "网络错误: %s" % body.get("error", "unknown"), None, body
+    if body.get("code") == 0 and isinstance(body.get("data"), dict):
+        data = body["data"]
+        at = data.get("accessToken") or ""
+        new_rt = data.get("refreshToken") or ""
+        if at:
+            return True, at, new_rt, "ok", status, body
+        return False, "", "", "刷新应答缺少 accessToken", status, body
+    code = body.get("code")
+    msg = body.get("msg") or str(body)[:150]
+    return False, "", "", "刷新失败 code=%s %s" % (code, msg), status, body
+
+
+def classify_refresh_failure(status, body):
+    """统一分类：返回 (kind, detail)。kind ∈ transient/throttle/session_dead/account_risk。"""
+    rg = _rg()
+    return rg.classify_refresh_error(http_code=status, body=body)
+
+
+def read_latest_rt(name, fallback=""):
+    """锁内重读网关 accounts.json 该账号最新 RT（manager 侧 CAS 探测）。"""
+    try:
+        from . import gateway_sync
+        path = gateway_sync.rotator_home() / "accounts.json"
+        import json as _json
+        with open(path, encoding="utf-8") as f:
+            raw = _json.load(f) or {}
+        accs = raw if isinstance(raw, list) else (raw.get("accounts") or [])
+        for a in accs:
+            if (a.get("name") or "") == name and a.get("refresh_token"):
+                return a["refresh_token"]
+    except Exception:
+        pass
+    return fallback
 
 
 def checkin(refresh_token, user_id=None):
@@ -178,6 +423,16 @@ def query_quota_full(refresh_token):
     if not ok:
         return {"ok": False, "available": None, "granted": None, "used": None,
                 "expire_at": None, "days_left": None, "msg": msg, "new_rt": ""}
+    r = query_quota_at(at)
+    r["new_rt"] = new_rt
+    return r
+
+
+def query_quota_at(at):
+    """用已有 access token 查询额度（不再刷新；避免二次轮换丢新 RT / 重放）。"""
+    if not at:
+        return {"ok": False, "available": None, "granted": None, "used": None,
+                "expire_at": None, "days_left": None, "msg": "缺少 access token", "new_rt": ""}
 
     def _f(v):
         try:
@@ -188,7 +443,7 @@ def query_quota_full(refresh_token):
     d = _billing_get_summary(at)
     if not d:
         return {"ok": False, "available": None, "granted": None, "used": None,
-                "expire_at": None, "days_left": None, "msg": "余额查询失败", "new_rt": new_rt}
+                "expire_at": None, "days_left": None, "msg": "余额查询失败", "new_rt": ""}
     available = _f(d.get("TotalCredits"))
     pkgs = d.get("Packages") or []
     granted = sum(_f(p.get("CycleTotalCapacity")) or 0 for p in pkgs)
@@ -222,7 +477,7 @@ def query_quota_full(refresh_token):
             pass
     return {"ok": True, "available": available, "granted": granted or None,
             "used": used or None, "expire_at": expire_at, "days_left": days_left,
-            "msg": "ok", "new_rt": new_rt}
+            "msg": "ok", "new_rt": ""}
 
 
 def query_available_credits(refresh_token):

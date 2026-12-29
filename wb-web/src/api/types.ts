@@ -20,6 +20,15 @@ export interface Account {
   available_credits: number | null
   gateway_only: boolean
   gateway_disabled?: boolean | null
+  // 升级批1（P0 防重放）刷新状态列
+  session_dead_count?: number
+  token_unsaved?: boolean
+  account_risk?: boolean
+  pending_review?: boolean
+  pending_remaining?: number
+  next_refresh_at?: number
+  reauth_needed?: boolean
+  refresh_error?: string
 }
 
 export interface AccountCreatePayload {
@@ -271,6 +280,8 @@ export interface OAuthStartPayload {
   realm: 'cn' | 'intl'
   name: string
   priority: number
+  /** 扫码重登救号：只更新该账号；异 user_id 会被后端拒绝 */
+  target_account_id?: number | null
 }
 
 export interface OAuthStartResponse {
