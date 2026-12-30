@@ -45,47 +45,6 @@ REDEEM_TIERS = (
     ("28d", "legendary", "巅峰", 28),
 )
 
-# ---------------------------------------------------------------------------
-# 升级批2（P1）：成长任务分级表（定时只跑幂等领奖类，点亮类手动确认）
-# 机制参考（MIT）：ithtelab/workbuddy-manager（幂等领奖与点亮动作分离）
-# 分级口径：
-#   claim  = 幂等领奖类，仅领取已达成条件的奖励，服务端有 claimed/already_claimed
-#            保护，重复执行无副作用 → 定时自动执行；
-#   manual = 点亮类，需要主动行为推进活跃/日历/任务进度（模拟在线）→ 定时跳过，
-#            仅面板手动触发。拿不准的一律归 manual。
-# ---------------------------------------------------------------------------
-GROWTH_TASK_LEVELS = (
-    {"task": "旅行礼物领取", "endpoints": "GET /buddy/travel/status, POST /buddy/travel/claim",
-     "level": "claim",
-     "reason": "仅领取已到达（arrived）的旅行奖励，重复领取有保护，不制造活跃"},
-    {"task": "任务接单", "endpoints": "GET /tasks, POST /tasks/accept",
-     "level": "manual",
-     "reason": "接单启动任务进度计时，需主动活跃推进，属点亮前置动作"},
-    {"task": "任务领奖", "endpoints": "POST /tasks/{code}/claim",
-     "level": "claim",
-     "reason": "仅对 accept_status=completed 的已达成任务领奖，重复领有保护"},
-    {"task": "断登补登", "endpoints": "GET /streak, GET /heatmap, POST /makeup-cards/use",
-     "level": "manual",
-     "reason": "改写历史活跃日历与连登记录，属伪造活跃，保守归点亮类"},
-    {"task": "连登奖励兑换", "endpoints": "GET /redeem/summary, POST /redeem",
-     "level": "claim",
-     "reason": "已解锁档位奖励领取，服务端按 claimed 状态幂等，不改活跃日历"},
-    {"task": "盲盒抽奖", "endpoints": "GET /lottery/chances, POST /lottery/draw",
-     "level": "manual",
-     "reason": "需主动交互消耗抽奖机会（含实物奖地址链），非纯无条件领奖"},
-    {"task": "能量开 Buddy", "endpoints": "GET /buddy/quota, POST /buddy/open",
-     "level": "manual",
-     "reason": "主动开盒并覆盖旅行记录，制造活跃行为"},
-    {"task": "派出 Buddy 旅行", "endpoints": "GET /buddy/travel/config, POST /buddy/travel/depart",
-     "level": "manual",
-     "reason": "主动派出旅行制造活跃与回程礼物链，需人工确认"},
-)
-
-
-def growth_task_levels():
-    """返回分级全表（供面板标注与回执核对）。"""
-    return [dict(x) for x in GROWTH_TASK_LEVELS]
-
 
 # ---------------------------------------------------------------------------
 # 响应取值小工具（与参考实现同语义：兼容 data/result 信封）
@@ -236,34 +195,20 @@ class _Growth:
         return True
 
 
-def run_growth(refresh_token, user_id=None, mode="all"):
+def run_growth(refresh_token, user_id=None):
     """
     对单个账号执行一轮成长中心。返回 dict：
       {ok, report, credits_gained, energy, streak_days, idle,
-       failures, auth_failed, new_rt, mode, skipped_manual}
-
-    mode='scheduled'（定时默认）：只执行 claim 幂等领奖类，点亮类跳过并留「待手动」；
-    mode='manual'：执行全部任务（含点亮类），由面板手动触发。
+       failures, auth_failed, new_rt}
     new_rt 为令牌轮换后的新 refresh_token（非空时调用方必须回写并同步网关）。
     """
-    mode = str(mode or "all").strip().lower()
-    if mode not in ("scheduled", "claim", "manual", "all"):
-        mode = "all"
-    do_lightup = mode in ("manual", "all")
-
-    def skip_lightup(label):
-        g.skipped_manual.append(label)
-        g.parts.append("待手动：%s（点亮类，定时跳过）" % label)
-
     ok_r, at, new_rt, msg = wb.refresh_access_token(refresh_token)
     if not ok_r:
         return {"ok": False, "report": "成长中心跳过：令牌刷新失败（%s）" % msg,
                 "credits_gained": 0, "energy": None, "streak_days": None,
-                "idle": False, "failures": 1, "auth_failed": True, "new_rt": "",
-                "mode": mode, "skipped_manual": []}
+                "idle": False, "failures": 1, "auth_failed": True, "new_rt": ""}
 
     g = _Growth(at, user_id)
-    g.skipped_manual = []
     travel = None
     daily_limit = False
     streak_body = None
@@ -324,10 +269,7 @@ def run_growth(refresh_token, user_id=None, mode="all"):
                            if isinstance(t, dict) and t.get("task_code")
                            and not t.get("locked")
                            and t.get("accept_status") == "not_accepted"]
-                if not do_lightup:
-                    if pending:
-                        skip_lightup("任务接单（%d 项）" % len(pending))
-                for i in range(0, len(pending) if do_lightup else 0, 20):
+                for i in range(0, len(pending), 20):
                     batch = pending[i:i + 20]
                     acode, abody = g.post("/tasks/accept", {"task_codes": batch})
                     g._check_auth(acode)
@@ -388,9 +330,7 @@ def run_growth(refresh_token, user_id=None, mode="all"):
                 cards = _as_int(cards_obj.get("balance")) if isinstance(cards_obj, dict) \
                     else _as_int(cards_obj)
                 dates = []
-                if not do_lightup:
-                    skip_lightup("断登补登")
-                elif cards > 0:
+                if cards > 0:
                     hcode, hbody = g.get("/heatmap")
                     g._check_auth(hcode)
                     if not g._note_http(hcode, hbody, "查补登日历", required=True):
@@ -468,10 +408,7 @@ def run_growth(refresh_token, user_id=None, mode="all"):
             g._check_auth(lcode)
             chances = 0 if g._note_http(lcode, lbody, "查抽奖机会") \
                 else _as_int(_dig(lbody, "balance"))
-            if not do_lightup:
-                if chances > 0:
-                    skip_lightup("盲盒抽奖（%d 次机会）" % chances)
-            elif chances > 0:
+            if chances > 0:
                 dcode, dbody = g.post("/lottery/draw",
                                       {"client_token": _client_token()})
                 g._check_auth(dcode)
@@ -502,8 +439,6 @@ def run_growth(refresh_token, user_id=None, mode="all"):
             g.parts.append("Buddy 盲盒跳过：%s"
                            % ("旅行尚未结束或礼物未领到"
                               if travel in ("traveling", "arrived") else "旅行状态未知"))
-        elif not do_lightup:
-            skip_lightup("能量开 Buddy")
         else:
             try:
                 qcode, qbody = g.get("/buddy/quota")
@@ -538,40 +473,37 @@ def run_growth(refresh_token, user_id=None, mode="all"):
 
         # --- 7. 最后派出 Buddy（不覆盖在途礼物，每日名额未用完才派）---
         if travel == "idle" and not daily_limit:
-            if not do_lightup:
-                skip_lightup("派出 Buddy")
-            else:
-                try:
-                    ccode, cbody = g.get("/buddy/travel/config")
-                    g._check_auth(ccode)
-                    if not g._note_http(ccode, cbody, "查旅行配置", required=True):
-                        locs = _dig(cbody, "locations")
-                        if locs and isinstance(locs[0], dict):
-                            dcode, dbody = g.post("/buddy/travel/depart",
-                                                  {"location_id": locs[0].get("id")})
-                            m = str(_dig(dbody, "msg") or "")
-                            if dcode == 403 and m.strip().lower() == "no active buddy":
-                                g.parts.append("派 Buddy 跳过：尚未领养 Buddy")
+            try:
+                ccode, cbody = g.get("/buddy/travel/config")
+                g._check_auth(ccode)
+                if not g._note_http(ccode, cbody, "查旅行配置", required=True):
+                    locs = _dig(cbody, "locations")
+                    if locs and isinstance(locs[0], dict):
+                        dcode, dbody = g.post("/buddy/travel/depart",
+                                              {"location_id": locs[0].get("id")})
+                        m = str(_dig(dbody, "msg") or "")
+                        if dcode == 403 and m.strip().lower() == "no active buddy":
+                            g.parts.append("派 Buddy 跳过：尚未领养 Buddy")
+                        else:
+                            g._check_auth(dcode)
+                            if _api_success(dcode, dbody):
+                                loc = _dig(dbody, "location")
+                                loc = loc if isinstance(loc, dict) else {}
+                                dur = _dig(dbody, "duration_hours") \
+                                    or loc.get("duration_hours", "?")
+                                g.parts.append("派 Buddy 去%s（%s 小时后回）"
+                                               % (loc.get("name", "?"), dur))
+                                g.successes += 1
                             else:
-                                g._check_auth(dcode)
-                                if _api_success(dcode, dbody):
-                                    loc = _dig(dbody, "location")
-                                    loc = loc if isinstance(loc, dict) else {}
-                                    dur = _dig(dbody, "duration_hours") \
-                                        or loc.get("duration_hours", "?")
-                                    g.parts.append("派 Buddy 去%s（%s 小时后回）"
-                                                   % (loc.get("name", "?"), dur))
-                                    g.successes += 1
-                                else:
-                                    g.parts.append("派 Buddy 失败：%s" % (m or "HTTP %s" % dcode))
-                                    g.failures += 1
-                                    g.hard_failures += _is_hard_failure(dcode)
-                except _AuthStop:
-                    raise
-                except Exception as e:
-                    g.parts.append("派 Buddy 模块异常（%s）" % type(e).__name__)
-                    g.failures += 1
-                    g.hard_failures += 1
+                                g.parts.append("派 Buddy 失败：%s" % (m or "HTTP %s" % dcode))
+                                g.failures += 1
+                                g.hard_failures += _is_hard_failure(dcode)
+            except _AuthStop:
+                raise
+            except Exception as e:
+                g.parts.append("派 Buddy 模块异常（%s）" % type(e).__name__)
+                g.failures += 1
+                g.hard_failures += 1
 
     except _AuthStop:
         auth_failed = True
@@ -613,5 +545,4 @@ def run_growth(refresh_token, user_id=None, mode="all"):
             "energy": energy, "streak_days": streak_days,
             "idle": g.successes == 0 and g.failures == 0,
             "failures": g.failures, "auth_failed": auth_failed,
-            "new_rt": new_rt, "mode": mode,
-            "skipped_manual": g.skipped_manual}
+            "new_rt": new_rt}

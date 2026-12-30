@@ -1,5 +1,5 @@
 # ---- Stage 1: 前端构建（wb-web → wb-manager/static/dist，容器内产出，产物不入库）----
-FROM node:22-alpine AS frontend-builder
+FROM node:20-alpine AS frontend-builder
 
 WORKDIR /app/wb-web
 
@@ -12,7 +12,7 @@ COPY wb-web/ ./
 RUN npm run build
 
 # ---- Stage 2: Python 运行时（不引入 Node 运行时）----
-FROM python:3.13-slim
+FROM python:3.11-slim
 
 # 默认用国内镜像（NAS 侧构建可用）；ECS 侧构建时传 --build-arg PIP_INDEX=https://pypi.org/simple
 ARG PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
@@ -28,7 +28,6 @@ COPY wb-manager/static /app/static
 COPY --from=frontend-builder /app/wb-manager/static/dist /app/static/dist
 COPY wb-rotator/rotator.py /app/rotator.py
 COPY wb-rotator/quota_engine.py /app/quota_engine.py
-COPY wb-rotator/refresh_guard.py /app/refresh_guard.py
 COPY deploy/entrypoint.py /app/entrypoint.py
 COPY deploy/healthcheck.py /app/healthcheck.py
 

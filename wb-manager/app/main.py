@@ -18,7 +18,6 @@ from . import db
 from . import quota_status as qstatus
 from . import gateway_sync
 from . import scheduler
-from . import growth_client
 from . import workbuddy_client as wb
 from . import oauth_login
 
@@ -359,33 +358,6 @@ def api_accounts():
             "quota_percent": None, "available_credits": g.get("last_credits"),
             "gateway_only": True, "gateway_disabled": bool(g.get("disabled")),
         })
-    # 升级批1（P0）：暴露刷新防重放状态，供面板显示
-    # 状态 / session_dead 计数 / 待核实(pending) / token_unsaved / 待复核(account_risk)
-    # / 下次可刷时间 / 需重登。落盘状态以 refresh_guard 的共享文件为准（manager 与 rotator 同源）。
-    try:
-        _rg_mod = _rg()
-        for a in accounts:
-            nm = a.get("name") or ""
-            st = _rg_mod.get_account_state(nm) if nm else {}
-            pend = _rg_mod.pending_remaining(nm) if nm else 0
-            a["session_dead_count"] = int(st.get("session_dead_count")
-                                          or a.get("session_dead_count") or 0)
-            a["token_unsaved"] = bool(st.get("token_unsaved"))
-            a["account_risk"] = bool(st.get("account_risk"))
-            a["pending_review"] = bool(pend > 0)
-            a["pending_remaining"] = int(pend)
-            nra = float(st.get("next_refresh_at") or a.get("next_refresh_at") or 0)
-            a["next_refresh_at"] = int(nra) if nra else 0
-            a["reauth_needed"] = bool(a.get("reauth_needed")) or (
-                a.get("status") == "error" and not a.get("gateway_only"))
-            a["refresh_error"] = st.get("unsaved_reason") or st.get("risk_reason") \
-                or a.get("refresh_error") or ""
-            # 升级批2（P1）：6004 限额冷却截止（由网关落盘、跨进程可见）
-            cd = float(st.get("cooldown_until") or 0)
-            a["cooldown_until"] = int(cd) if cd > time.time() else 0
-            a["cooldown_source"] = st.get("cooldown_source") or ""
-    except Exception:
-        log.exception("附加刷新状态失败")
     return {"accounts": accounts}
 
 
@@ -444,99 +416,31 @@ def api_checkin_one(account_id: int):
 
 @app.post("/api/accounts/{account_id}/refresh-quota")
 def api_refresh_quota_one(account_id: int):
-    """手动刷新单个账号额度（真实可用积分 + 到期时间）。
-
-    升级批1：走与巡检相同的单飞事务（按账号锁 + CAS + pending + 错误分类），
-    不再自己直接调 query_quota_full —— 否则手动刷新与巡检/网关并发时会重放 RT。
-    """
+    """手动刷新单个账号额度（真实可用积分 + 到期时间）"""
     acc = db.get_account(account_id)
     if not acc:
         raise HTTPException(404, "账号不存在")
-    try:
-        scheduler._refresh_one_quota(acc)
-    except Exception as e:
-        log.exception("手动刷新额度失败 %s", acc["name"])
-        return {"ok": False, "quota_total": None, "granted_total": None,
-                "used_total": None, "expire_at": None, "days_left": None,
-                "message": "刷新失败: %s" % str(e)[:150]}
-    cur = db.get_account(account_id) or acc
-    ok = bool(cur.get("quota_checked_at"))
-    msg = cur.get("refresh_error") or ("ok" if ok else "未刷新（待核实/阻断/退避中）")
-    return {"ok": ok and not cur.get("refresh_error"),
-            "quota_total": cur.get("quota_total"),
-            "granted_total": cur.get("quota_total"),
-            "used_total": cur.get("quota_used"),
-            "expire_at": cur.get("quota_expire_at"), "days_left": None,
-            "message": msg, "refresh_error": cur.get("refresh_error") or "",
-            "session_dead_count": cur.get("session_dead_count") or 0}
-
-
-@app.post("/api/accounts/{account_id}/resolve-state")
-def api_resolve_account_state(account_id: int, body: dict | None = None):
-    """手动解除账号的刷新阻断标记（升级批1：待核实 pending / 待复核 risk / 全部）。
-
-    - flag=pending（默认）：清 pending 记录，允许下一次巡检立即重试一次；
-    - flag=risk：人工复核无误后解除 account_risk 暂停；
-    - flag=all：清 pending + token_unsaved + account_risk + session_dead 计数，
-      并把面板状态从 error 复位为 active（仅在已确认令牌有效/已重登后使用）。
-    """
-    acc = db.get_account(account_id)
-    if not acc:
-        raise HTTPException(404, "账号不存在")
-    flag = ((body or {}).get("flag") or "pending").strip().lower()
-    rg = _rg()
-    name = acc["name"]
-    if flag == "pending":
-        rg.clear_pending(name)
-        db.update_account(account_id, refresh_error="")
-    elif flag == "risk":
-        rg.clear_risk(name)
-        db.update_account(account_id, refresh_error="", reauth_needed=0)
-    elif flag == "all":
-        rg.reset_account(name)
-        db.update_account(account_id, refresh_error="", reauth_needed=0,
-                          session_dead_count=0, next_refresh_at=0,
-                          status=("active" if acc.get("status") == "error" else acc.get("status")))
-    else:
-        raise HTTPException(400, "flag 只能是 pending / risk / all")
-    log.info("手动解除刷新标记 account=%s flag=%s", name, flag)
-    return {"ok": True, "flag": flag, "state": rg.get_account_state(name)}
-
-
-@app.get("/api/growth/tasks")
-def api_growth_tasks():
-    """升级批2（P1）：成长任务分级全表与执行口径（供面板标注）。"""
-    return {"scheduled_level": "claim", "manual_levels": ["manual"],
-            "tasks": growth_client.growth_task_levels()}
-
-
-@app.post("/api/accounts/{account_id}/growth")
-def api_growth_manual(account_id: int, body: dict | None = None):
-    """面板手动触发成长中心（可执行点亮类；定时只跑幂等领奖类）。"""
-    acc = db.get_account(account_id)
-    if not acc:
-        raise HTTPException(404, "账号不存在")
-    mode = ((body or {}).get("mode") or "manual").strip().lower()
-    if mode not in ("manual", "scheduled"):
-        raise HTTPException(400, "mode 只能是 manual / scheduled")
-    try:
-        r = growth_client.run_growth(acc["token"], acc["user_id"], mode=mode)
-    except Exception as e:
-        log.exception("手动成长中心异常 %s", acc["name"])
-        raise HTTPException(500, "成长中心执行失败: %s" % str(e)[:150])
-    if r.get("new_rt") and r["new_rt"] != acc["token"]:
-        db.update_account(account_id, token=r["new_rt"])
-        try:
-            gateway_sync.sync_gateway_rt(acc["name"], r["new_rt"])
-        except Exception:
-            log.exception("手动成长令牌同步网关失败 %s", acc["name"])
-    db.add_checkin_log(account_id, bool(r.get("ok")),
-                       "成长中心(%s)：%s" % ("手动" if mode == "manual" else "定时",
-                                          (r.get("report") or "")[:400]),
-                       str(r.get("credits_gained") or ""))
-    return {"ok": bool(r.get("ok")), "mode": r.get("mode"),
-            "report": r.get("report"), "credits_gained": r.get("credits_gained"),
-            "skipped_manual": r.get("skipped_manual") or []}
+    r = wb.query_quota_full(acc["token"])
+    fields = {"quota_checked_at": scheduler.time_str()}
+    if r["ok"] and r["available"] is not None:
+        if r["granted"]:
+            fields["quota_total"] = r["granted"]
+            fields["quota_used"] = r["used"] or 0
+        else:
+            fields["quota_total"] = r["available"]
+            fields["quota_used"] = 0
+        fields["status"] = "active"
+        if r["expire_at"]:
+            fields["quota_expire_at"] = r["expire_at"]
+    if r["new_rt"] and r["new_rt"] != acc["token"]:
+        fields["token"] = r["new_rt"]
+    db.update_account(account_id, **fields)
+    # A1: 本侧轮换出的新令牌同步到网关池
+    if fields.get("token") and fields["token"] != acc["token"]:
+        gateway_sync.sync_gateway_rt(acc["name"], fields["token"])
+    return {"ok": r["ok"], "quota_total": r["available"],
+            "granted_total": r["granted"], "used_total": r["used"],
+            "expire_at": r["expire_at"], "days_left": r["days_left"], "message": r["msg"]}
 
 
 # ---------- 手动切换代理账号（置顶） ----------
@@ -1046,23 +950,6 @@ class LoginStartIn(BaseModel):
     realm: str = "cn"            # cn=国内版 / intl=国际版
     name: str = ""               # 留空则用官方昵称 / 邮箱兜底
     priority: int = 100
-    target_account_id: int | None = None   # 扫码重登救号：只更新该账号，禁止新建/覆盖他人
-
-
-def _rg():
-    """共享刷新状态模块（wb-rotator/refresh_guard.py）；容器内 /app 直接可 import。"""
-    import sys as _sys
-    try:
-        import refresh_guard
-        return refresh_guard
-    except ImportError:
-        pass
-    _here = os.path.dirname(os.path.abspath(__file__))
-    for _cand in (os.path.join(os.path.dirname(os.path.dirname(_here)), "wb-rotator"), "/app"):
-        if os.path.isfile(os.path.join(_cand, "refresh_guard.py")) and _cand not in _sys.path:
-            _sys.path.insert(0, _cand)
-    import refresh_guard
-    return refresh_guard
 
 
 def _write_gateway_account(name, rt, priority=100):
@@ -1099,89 +986,35 @@ def _write_gateway_account(name, rt, priority=100):
 
 
 def _import_oauth_account(cred):
-    """授权成功后双写入库（升级批1：扫码重登救号闭环）。
-
-    - 指定 target_account_id（从死号卡片「重新登录」进入）：只允许更新该账号；
-      若扫码得到的新 user_id 与目标账号已有 user_id 不一致 → 抛错停下，不新建、不覆盖。
-    - 未指定（普通新增/扫码）：先按 user_id 匹配已有账号；没有则按名称匹配。
-      名称命中但 user_id 不一致 → 抛错停下，禁止静默覆盖别的号。
-    - 命中已有账号：轮换 RT、status 转 active、清 exhausted_date / session_dead /
-      待核实(pending) / token_unsaved / account_risk 标记，同步网关 accounts.json；
-      rotator 每次取令牌都重读 accounts.json（RT 变化即作废旧 AT 缓存），免重启即生效。
-    """
+    """授权成功后双写入库（幂等：同名账号更新令牌，不重复新增）。"""
     p = cred.get("profile") or {}
+    name = ((cred.get("name") or "").strip() or (p.get("nickname") or "").strip()
+            or (p.get("email") or "").strip()
+            or ("授权账号-" + cred["refresh_token"][:8]))
     rt = cred["refresh_token"]
-    uid = str(p.get("uid") or p.get("email") or "").strip()
-    target_id = cred.get("target_account_id")
+    uid = p.get("uid") or p.get("email") or ""
     priority = int(cred.get("priority") or 100)
-    accounts = db.list_accounts()
-    existing = None
-    display_name = (cred.get("name") or "").strip()
 
-    if target_id:
-        existing = db.get_account(int(target_id))
-        if not existing:
-            raise ValueError("目标账号不存在(id=%s)，已停止入库" % target_id)
-        old_uid = str(existing.get("user_id") or "").strip()
-        if uid and old_uid and uid != old_uid:
-            raise ValueError(
-                "扫码登录的账号(%s)与目标账号「%s」不是同一个(user_id 不一致)，已停止入库，"
-                "未改动任何数据；请确认扫的是该账号，或取消后改用「添加账号」。" %
-                (uid[:8] + "…" if len(uid) > 8 else uid, existing["name"]))
-    else:
-        if uid:
-            same_uid = [a for a in accounts if str(a.get("user_id") or "").strip() == uid]
-            if same_uid:
-                existing = same_uid[0]
-        if existing is None:
-            display_name = (display_name or (p.get("nickname") or "").strip()
-                            or (p.get("email") or "").strip()
-                            or ("授权账号-" + rt[:8]))
-            same_name = [a for a in accounts if a["name"] == display_name]
-            if same_name:
-                cand = same_name[0]
-                old_uid = str(cand.get("user_id") or "").strip()
-                if uid and old_uid and uid != old_uid:
-                    raise ValueError(
-                        "账号名称「%s」已被另一个账号占用(user_id 不一致)，已停止入库，"
-                        "请更换名称或放弃本次授权。" % display_name)
-                existing = cand
-
+    existing = next((a for a in db.list_accounts() if a["name"] == name), None)
     if existing:
-        name = existing["name"]
-        rg = _rg()
-        rg.reset_account(name)   # 清 pending / token_unsaved / account_risk / session_dead
-        db.update_account(
-            existing["id"], token=rt, user_id=uid or existing.get("user_id") or "",
-            status="active", reauth_needed=0, session_dead_count=0,
-            refresh_error="", next_refresh_at=0, token_refreshed_at=time.time(),
-            token_expires_at=0,
-        )
+        db.update_account(existing["id"], token=rt,
+                          user_id=uid or existing["user_id"], status="active")
         panel, pid = "updated", existing["id"]
     else:
-        name = display_name or ("授权账号-" + rt[:8])
         pid = db.add_account(name, uid, rt, priority)
         panel = "added"
-        db.update_account(pid, token_refreshed_at=time.time(), reauth_needed=0)
-    gw = _write_gateway_account(name, rt, priority or 100)
+    gw = _write_gateway_account(name, rt, priority)
     # 只记名称与动作，绝不把令牌写进日志
-    log.info("官方授权账号入库 name=%s realm=%s panel=%s gateway=%s target=%s",
-             name, cred.get("realm"), panel, gw, target_id or "-")
+    log.info("官方授权账号入库 name=%s realm=%s panel=%s gateway=%s",
+             name, cred.get("realm"), panel, gw)
     return {"name": name, "uid": uid, "realm": cred.get("realm"),
             "panel": panel, "panel_id": pid, "gateway": gw}
 
 
 @app.post("/api/login/start")
 def api_login_start(body: LoginStartIn):
-    name, priority, target = body.name, body.priority, body.target_account_id
-    if target:
-        acc = db.get_account(target)
-        if not acc:
-            raise HTTPException(404, "目标账号不存在")
-        name = acc["name"]               # 救号只更新目标账号，名称/置顶权重沿用
-        priority = acc.get("priority") or 100
     try:
-        return oauth_login.start(body.realm, name, priority, target_account_id=target)
+        return oauth_login.start(body.realm, body.name, body.priority)
     except (ValueError, RuntimeError) as e:
         raise HTTPException(400, str(e))
     except Exception as e:

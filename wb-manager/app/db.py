@@ -72,25 +72,6 @@ def init_db():
         if "note" not in cols:
             # note = 用户自定义备注（面板可编辑）
             db.execute("ALTER TABLE accounts ADD COLUMN note TEXT")
-        # 升级批1（P0 防重放）：刷新寿命与状态列（幂等迁移，旧数据兼容）
-        if "token_expires_at" not in cols:
-            # token_expires_at = 最近一次刷新上游返回的过期时刻（epoch 秒）
-            db.execute("ALTER TABLE accounts ADD COLUMN token_expires_at REAL DEFAULT 0")
-        if "token_refreshed_at" not in cols:
-            # token_refreshed_at = 最近一次刷新成功时间（epoch 秒）
-            db.execute("ALTER TABLE accounts ADD COLUMN token_refreshed_at REAL DEFAULT 0")
-        if "refresh_error" not in cols:
-            # refresh_error = 最近一次刷新错误分类（transient/throttle/session_dead/account_risk）
-            db.execute("ALTER TABLE accounts ADD COLUMN refresh_error TEXT DEFAULT ''")
-        if "session_dead_count" not in cols:
-            # session_dead_count = 连续 session_dead 计数（达 3 转 error）
-            db.execute("ALTER TABLE accounts ADD COLUMN session_dead_count INTEGER DEFAULT 0")
-        if "next_refresh_at" not in cols:
-            # next_refresh_at = 下次允许刷新时刻（epoch 秒，退避/节流）
-            db.execute("ALTER TABLE accounts ADD COLUMN next_refresh_at REAL DEFAULT 0")
-        if "reauth_needed" not in cols:
-            # reauth_needed = 需人工扫码重登（error 或升级批1 阻断标记的统一面板口径）
-            db.execute("ALTER TABLE accounts ADD COLUMN reauth_needed INTEGER DEFAULT 0")
         db.commit()
 
 
@@ -120,19 +101,6 @@ def list_accounts(include_disabled=True):
     return [row_to_dict(r) for r in db.execute(sql).fetchall()]
 
 
-def list_quota_refresh_accounts():
-    """额度刷新候选集：除人工停用（disabled）外的全部账号。
-
-    error 是登录态/令牌失效的自动判定，必须继续参与每小时重试，
-    否则会被 WHERE status='active' 永久排除、永远无法自动恢复。
-    升级批1（P0）：巡检节奏改为按剩余寿命（见 scheduler.run_quota_refresh），
-    本函数只负责候选集口径——error 账号包含、disabled 排除。
-    """
-    db = get_db()
-    sql = "SELECT * FROM accounts WHERE status != 'disabled' ORDER BY priority ASC, id ASC"
-    return [row_to_dict(r) for r in db.execute(sql).fetchall()]
-
-
 def get_account(account_id):
     db = get_db()
     return row_to_dict(db.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone())
@@ -142,9 +110,7 @@ def update_account(account_id, **fields):
     """允许更新的字段白名单"""
     allowed = {"name", "user_id", "token", "priority", "quota_total", "quota_used",
                "status", "last_checkin_at", "last_checkin_result", "checkin_streak",
-               "quota_checked_at", "quota_expire_at", "note",
-               "token_expires_at", "token_refreshed_at", "refresh_error",
-               "session_dead_count", "next_refresh_at", "reauth_needed"}
+               "quota_checked_at", "quota_expire_at", "note"}
     keys = [k for k in fields if k in allowed]
     if not keys:
         return

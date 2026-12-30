@@ -7,22 +7,19 @@ export default defineConfig({
   plugins: [vue(), tailwindcss()],
   resolve: {
     alias: {
-      '@': path.resolve(import.meta.dirname, 'src'),
+      '@': path.resolve(__dirname, 'src'),
     },
   },
   base: '/',
   build: {
-    outDir: path.resolve(import.meta.dirname, '../wb-manager/static/dist'),
+    outDir: path.resolve(__dirname, '../wb-manager/static/dist'),
     emptyOutDir: true,
     sourcemap: false,
     rollupOptions: {
       output: {
-        // Vite 8 / Rolldown：原 manualChunks 对象形式已移除，改用 codeSplitting.groups
-        codeSplitting: {
-          groups: [
-            { name: 'vue-vendor', test: /node_modules[\\/](vue|vue-router|pinia)[\\/]/ },
-            { name: 'icons', test: /node_modules[\\/]lucide-vue-next[\\/]/ },
-          ],
+        manualChunks: {
+          'vue-vendor': ['vue', 'vue-router', 'pinia'],
+          icons: ['lucide-vue-next'],
         },
       },
     },

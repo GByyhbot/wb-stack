@@ -356,7 +356,7 @@ onMounted(() => {
               </select>
             </label>
             <label class="block">
-              <span class="text-[11px] text-[var(--text-secondary)]">成长中心（定时仅幂等领奖，点亮类账号卡手动触发）</span>
+              <span class="text-[11px] text-[var(--text-secondary)]">成长中心（签到后领旅行/任务/连登/盲盒）</span>
               <select
                 v-model="settings.growth_enabled"
                 class="mt-1 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs outline-none focus:border-indigo-500"
