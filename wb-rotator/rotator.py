@@ -842,12 +842,17 @@ def persist_rotation(acc, new_rt, expires_at=0):
 
 
 def _sync_panel_db(name, new_rt, expires_at=0):
-    """A1: 网关轮换出的新令牌同步回面板 DB（同名精确匹配）。
+    """A1: 网关轮换出的新令牌同步回面板 DB（按 resolve_name 解析面板真实账号名）。
 
     背景：OAuth 入库把同一把轮换型 RT 同时写进面板 DB 与网关 accounts.json，
     两边各自刷新、各自回写自己那份的话，必然有一边攥着上一代令牌互相刷死。
     约定：谁刷新谁负责把新令牌同步到另一份存储。本函数处理「网关 → 面板」方向
     （面板 → 网关方向在 wb-manager 的 app/gateway_sync.py）。
+
+    2026-12-30 修复：面板名可能带备注（如「备用1(向阳而生)」）而网关名是「备用1」，
+    原先 WHERE name=? 精确匹配会更新 0 行且静默成功，导致双副本 RT 分叉。现改为
+    先用 resolve_name（全等优先、前缀唯一命中，与 manager 侧同一规则）解析面板
+    真实账号名；多命中/零命中不更新并告警，UPDATE 后校验 rowcount。
     仅在 WB_DB_PATH 指向真实文件时生效（Docker 单容器部署）；本机单跑网关时
     没有面板 DB，静默跳过。同步失败只记日志，不影响本次调用。
     """
@@ -858,13 +863,38 @@ def _sync_panel_db(name, new_rt, expires_at=0):
         import sqlite3
         conn = sqlite3.connect(db_path, timeout=5)
         try:
+            cands = [r[0] for r in conn.execute("SELECT name FROM accounts")]
+            panel_name = resolve_name(name, cands)
+            if not panel_name:
+                hits = [c for c in cands if c and (c.startswith(name) or name.startswith(c))]
+                if hits:
+                    sys.stderr.write(
+                        "[rotator] 同步新令牌到面板 DB 跳过(%s): 面板账号名多命中 %s，不更新\n"
+                        % (name, hits))
+                else:
+                    sys.stderr.write(
+                        "[rotator] 同步新令牌到面板 DB 跳过(%s): 面板无匹配账号，现有候选 %s\n"
+                        % (name, [c for c in cands if c][:10]))
+                return
             if expires_at:
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE accounts SET token=?, token_refreshed_at=?, token_expires_at=? WHERE name=?",
-                    (new_rt, time.time(), float(expires_at), name))
+                    (new_rt, time.time(), float(expires_at), panel_name))
             else:
-                conn.execute("UPDATE accounts SET token=? WHERE name=?", (new_rt, name))
+                cur = conn.execute("UPDATE accounts SET token=? WHERE name=?", (new_rt, panel_name))
+            if not cur.rowcount:
+                conn.rollback()
+                sys.stderr.write(
+                    "[rotator] 同步新令牌到面板 DB 失败(%s→%s): UPDATE 命中 0 行\n"
+                    % (name, panel_name))
+                return
             conn.commit()
+            if panel_name == name:
+                sys.stderr.write("[rotator][INFO] 新令牌已同步到面板 DB: %s\n" % panel_name)
+            else:
+                sys.stderr.write(
+                    "[rotator][INFO] 新令牌已同步到面板 DB: %s（网关名 %s）\n"
+                    % (panel_name, name))
         finally:
             conn.close()
     except Exception as e:

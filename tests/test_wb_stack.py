@@ -124,6 +124,84 @@ def test_persist_rotation_syncs_panel_db(rot, tmp_path, monkeypatch):
     assert row[0] == "rt_new"
 
 
+def _panel_db(dbf, names):
+    conn = sqlite3.connect(str(dbf))
+    conn.execute(
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT, token TEXT,"
+        " token_refreshed_at REAL, token_expires_at REAL)")
+    for n in names:
+        conn.execute("INSERT INTO accounts (name, token) VALUES (?, 'rt_old')", (n,))
+    conn.commit()
+    conn.close()
+
+
+def test_sync_panel_db_prefix_name(rot, tmp_path, monkeypatch, capsys):
+    """2026-12-30: 网关名是面板名前缀时（备用1 → 备用1(向阳而生)）回写成功并记日志"""
+    dbf = tmp_path / "panel.db"
+    _panel_db(dbf, ["备用1(向阳而生)", "枯木"])
+    monkeypatch.setenv("WB_DB_PATH", str(dbf))
+    rot._sync_panel_db("备用1", "rt_new", expires_at=1900000000)
+    conn = sqlite3.connect(str(dbf))
+    rows = dict(conn.execute("SELECT name, token FROM accounts").fetchall())
+    row = conn.execute(
+        "SELECT token_refreshed_at, token_expires_at FROM accounts WHERE name='备用1(向阳而生)'"
+    ).fetchone()
+    conn.close()
+    assert rows["备用1(向阳而生)"] == "rt_new"
+    assert rows["枯木"] == "rt_old"
+    assert row[0] and row[1] == 1900000000.0
+    err = capsys.readouterr().err
+    assert "[INFO]" in err and "备用1(向阳而生)" in err
+    assert "rt_new" not in err and "rt_old" not in err
+
+
+def test_sync_panel_db_ambiguous_no_update(rot, tmp_path, monkeypatch, capsys):
+    """2026-12-30: 前缀多命中时不更新并告警（含网关名与候选名，不含 token）"""
+    dbf = tmp_path / "panel.db"
+    _panel_db(dbf, ["备用1(向阳而生)", "备用10"])
+    monkeypatch.setenv("WB_DB_PATH", str(dbf))
+    rot._sync_panel_db("备用1", "rt_new")
+    conn = sqlite3.connect(str(dbf))
+    rows = dict(conn.execute("SELECT name, token FROM accounts").fetchall())
+    conn.close()
+    assert rows == {"备用1(向阳而生)": "rt_old", "备用10": "rt_old"}
+    err = capsys.readouterr().err
+    assert "备用1" in err and "备用1(向阳而生)" in err and "备用10" in err
+    assert "多命中" in err
+    assert "rt_new" not in err and "rt_old" not in err
+
+
+def test_sync_panel_db_zero_hit_warns(rot, tmp_path, monkeypatch, capsys):
+    """2026-12-30: 零命中时不更新并告警（含网关名与面板候选名）"""
+    dbf = tmp_path / "panel.db"
+    _panel_db(dbf, ["枯木", "姐姐大号"])
+    monkeypatch.setenv("WB_DB_PATH", str(dbf))
+    rot._sync_panel_db("备用1", "rt_new")
+    conn = sqlite3.connect(str(dbf))
+    rows = dict(conn.execute("SELECT name, token FROM accounts").fetchall())
+    conn.close()
+    assert rows == {"枯木": "rt_old", "姐姐大号": "rt_old"}
+    err = capsys.readouterr().err
+    assert "备用1" in err and "枯木" in err and "姐姐大号" in err
+    assert "无匹配" in err
+    assert "rt_new" not in err and "rt_old" not in err
+
+
+def test_sync_panel_db_exact_name_unchanged(rot, tmp_path, monkeypatch, capsys):
+    """2026-12-30: 全等名行为不变，且全等优先于前缀候选"""
+    dbf = tmp_path / "panel.db"
+    _panel_db(dbf, ["同步号", "同步号(备注)"])
+    monkeypatch.setenv("WB_DB_PATH", str(dbf))
+    rot._sync_panel_db("同步号", "rt_new")
+    conn = sqlite3.connect(str(dbf))
+    rows = dict(conn.execute("SELECT name, token FROM accounts").fetchall())
+    conn.close()
+    assert rows == {"同步号": "rt_new", "同步号(备注)": "rt_old"}
+    err = capsys.readouterr().err
+    assert "[INFO]" in err and "同步号" in err
+    assert "rt_new" not in err
+
+
 def test_accounts_file_lock(rot):
     """A2: 跨进程文件锁可获取/释放，锁文件落在数据目录"""
     with rot._accounts_file_lock():
@@ -206,6 +284,35 @@ def test_gateway_sync_rt(mgr, monkeypatch):
     with open(path, encoding="utf-8") as f:
         pool = json.load(f)["accounts"]
     assert pool[1]["refresh_token"] == "r1" and pool[2]["refresh_token"] == "r10"
+
+
+def test_manager_rotation_prefix_name_panel_db(mgr, monkeypatch):
+    """2026-12-30: 网关名是面板名前缀时，manager 侧落盘（面板 DB + 网关池）两侧都不落空"""
+    import contextlib
+    db, gs = mgr["db"], mgr["gs"]
+    import app.workbuddy_client as wb
+    monkeypatch.setenv("WB_ROTATOR_HOME", mgr["rot_home"])
+    pid = db.add_account("前缀同步(备注)", "u-prefix", "rt_panel_old", 7)
+    try:
+        path = os.path.join(mgr["rot_home"], "accounts.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"accounts": [
+                {"name": "前缀同步", "refresh_token": "rt_gw_old", "priority": 7},
+            ]}, f, ensure_ascii=False)
+        assert wb.read_latest_rt("前缀同步(备注)") == "rt_gw_old"
+
+        @contextlib.contextmanager
+        def _fake_lock():
+            yield gs.Path(path)
+
+        monkeypatch.setattr(gs, "gateway_file_lock", _fake_lock)
+        wb._persist_manager_rotation("前缀同步", "rt_new", 1900000000)
+        assert db.get_account(pid)["token"] == "rt_new"
+        with open(path, encoding="utf-8") as f:
+            pool = json.load(f)["accounts"]
+        assert pool[0]["refresh_token"] == "rt_new"
+    finally:
+        db.delete_account(pid)
 
 
 def test_quota_refresh_survives_one_bad_account(mgr, monkeypatch):

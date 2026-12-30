@@ -162,7 +162,10 @@ def _persist_manager_rotation(name, new_rt, expires_at=0):
     import os as _os
     import time as _time
     from . import db, gateway_sync
-    acc = next((a for a in db.list_accounts() if a.get("name") == name), None)
+    # 2026-12-30: 面板名可能带备注（备用1(向阳而生)）而网关名是裸名（备用1），
+    # name 来自 _resolve_account_by_rt（先网关后面板），按全等优先/前缀唯一命中
+    # 定位面板账号，避免精确名匹配落空导致面板 DB 未回写。
+    acc = gateway_sync.find_pool_entry(db.list_accounts(), name)
     if acc:
         try:
             db.update_account(acc["id"], token=new_rt,
@@ -196,8 +199,8 @@ def _persist_manager_rotation(name, new_rt, expires_at=0):
 def _db_note_refresh_result(name, kind, detail="", count=0):
     """守卫事务的失败结果同步到面板 DB（session_dead 计数达标转 error）。"""
     try:
-        from . import db
-        acc = next((a for a in db.list_accounts() if a.get("name") == name), None)
+        from . import db, gateway_sync
+        acc = gateway_sync.find_pool_entry(db.list_accounts(), name)
         if not acc:
             return
         if kind == "session_dead":
@@ -233,8 +236,8 @@ def _guarded_refresh_manager(account, rt):
                 latest = read_latest_rt(name, fallback="")
                 db_rt = ""
                 try:
-                    from . import db
-                    acc = next((a for a in db.list_accounts() if a.get("name") == name), None)
+                    from . import db, gateway_sync
+                    acc = gateway_sync.find_pool_entry(db.list_accounts(), name)
                     db_rt = (acc or {}).get("token") or ""
                 except Exception:
                     pass
@@ -337,9 +340,9 @@ def read_latest_rt(name, fallback=""):
         with open(path, encoding="utf-8") as f:
             raw = _json.load(f) or {}
         accs = raw if isinstance(raw, list) else (raw.get("accounts") or [])
-        for a in accs:
-            if (a.get("name") or "") == name and a.get("refresh_token"):
-                return a["refresh_token"]
+        entry = gateway_sync.find_pool_entry(accs, name)
+        if entry and entry.get("refresh_token"):
+            return entry["refresh_token"]
     except Exception:
         pass
     return fallback
