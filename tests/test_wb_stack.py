@@ -1466,3 +1466,44 @@ def test_quota_status_priority_merge(mgr):
     c = merged(success_count=1)
     assert c["status"] == "normal"
 
+
+
+def test_reauth_target_account_updates_only_target(mgr, monkeypatch):
+    """重新授权：异 user_id 停下不覆盖；同 user_id 只更新目标账号并恢复网关条目"""
+    import contextlib
+    from pathlib import Path
+    db, main = mgr["db"], mgr["main"]
+    monkeypatch.setenv("WB_ROTATOR_HOME", mgr["rot_home"])
+    path = os.path.join(mgr["rot_home"], "accounts.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"accounts": [{"name": "重授号", "refresh_token": "rt-dead", "priority": 9,
+                                 "exhausted_date": "2026-12-17", "disabled": True}]},
+                  f, ensure_ascii=False)
+
+    @contextlib.contextmanager
+    def fake_lock():
+        yield Path(path)
+
+    monkeypatch.setattr(main.gateway_sync, "gateway_file_lock", fake_lock)
+    aid = db.add_account("重授号", "uid-1", "rt-dead", 9)
+    db.update_account(aid, status="error")
+    n_before = len(db.list_accounts())
+
+    with pytest.raises(ValueError):
+        main._import_oauth_account({
+            "realm": "cn", "refresh_token": "rt-other", "target_account_id": aid,
+            "priority": 9, "profile": {"uid": "uid-2", "nickname": "别的号"}})
+    assert db.get_account(aid)["token"] == "rt-dead"
+    assert len(db.list_accounts()) == n_before
+
+    res = main._import_oauth_account({
+        "realm": "cn", "refresh_token": "rt-fresh", "target_account_id": aid,
+        "priority": 9, "profile": {"uid": "uid-1", "nickname": "重授号"}})
+    assert res["panel"] == "updated" and res["panel_id"] == aid and res["gateway"] == "updated"
+    row = db.get_account(aid)
+    assert row["token"] == "rt-fresh" and row["status"] == "active" and row["priority"] == 9
+    assert len(db.list_accounts()) == n_before
+    with open(path, encoding="utf-8") as f:
+        p = json.load(f)["accounts"][0]
+    assert p["refresh_token"] == "rt-fresh" and p["disabled"] is False
+    assert p["exhausted_date"] == ""

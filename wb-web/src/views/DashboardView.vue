@@ -23,6 +23,8 @@ import { availOf, fmtCredits, fmtTokens, localDateStr } from '@/utils/format'
 import AccountCard from '@/components/AccountCard.vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import NoteModal from '@/components/NoteModal.vue'
+import ReauthModal from '@/components/ReauthModal.vue'
+import { useOAuthLogin } from '@/composables/useOAuthLogin'
 
 const router = useRouter()
 const store = useAppStore()
@@ -37,6 +39,36 @@ const noteSaving = ref(false)
 // 删除确认弹窗状态
 const deleteTarget = ref<Account | null>(null)
 const deleting = ref(false)
+
+// ---- 异常/过期账号重新授权（复用官网 OAuth 设备授权流程）----
+const reauthTarget = ref<Account | null>(null)
+const reauth = useOAuthLogin(() => {
+  const name = reauthTarget.value?.name || ''
+  store.notify(`重新授权成功：${name} 已恢复`)
+  void Promise.allSettled([store.fetchAccounts(), store.fetchActive(), store.fetchLogs(100)])
+})
+
+async function handleReauth(acc: Account) {
+  reauthTarget.value = acc
+  try {
+    // 带上 target_account_id：后端只允许更新该账号，扫到别的账号会明确报错停下
+    await reauth.start({
+      realm: 'cn',
+      name: acc.name,
+      priority: acc.priority,
+      target_account_id: acc.id,
+    })
+  } catch {
+    store.notify('授权启动失败', false)
+  }
+}
+
+async function closeReauth() {
+  if (reauth.running.value) {
+    await reauth.cancel()
+  }
+  reauthTarget.value = null
+}
 
 const stats = computed(() => {
   const accs = store.accounts
@@ -457,12 +489,23 @@ async function confirmDelete() {
             @validate="handleValidate"
             @toggle-status="handleToggleStatus"
             @remove="deleteTarget = $event"
+            @reauth="handleReauth"
           />
         </div>
       </div>
     </div>
 
     <!-- 自定义弹窗：替换原生 prompt / confirm -->
+    <ReauthModal
+      :open="reauthTarget !== null"
+      :account-name="reauthTarget?.name || ''"
+      :running="reauth.running.value"
+      :auth-url="reauth.authUrl.value"
+      :status-text="reauth.statusText.value"
+      @cancel="reauth.cancel"
+      @close="closeReauth"
+    />
+
     <NoteModal
       :open="noteTarget !== null"
       :account-name="noteTarget?.name || ''"

@@ -607,15 +607,19 @@ class AccountSession:
         self.name = name
         self._at = ""
         self._at_time = 0
+        self._at_rt = ""   # 产出当前缓存 AT 的 RT；RT 变了（重新授权/别处轮换）立即失效
 
     def current(self):
         """实时获取该账号的最新配置条目；已被删除返回 None"""
         return find_account(self.name)
 
     def get_access_token(self):
-        # 简单缓存 30 分钟，避免每请求都刷新
+        # 简单缓存 30 分钟，避免每请求都刷新；但 accounts.json 里的 RT 变了
+        # （重新授权/别处轮换）就立即作废旧缓存重取，免重启生效。
         if self._at and time.time() - self._at_time < 1800:
-            return self._at
+            cur = self.current() or {}
+            if not cur or cur.get("refresh_token") == self._at_rt:
+                return self._at
         acc = self.current()
         if not acc:
             raise RuntimeError("账号已被移除(%s)" % self.name)
@@ -628,6 +632,7 @@ class AccountSession:
             raise TokenNetworkError("令牌刷新网络失败(%s): %s" % (self.name, msg))
         self._at = at
         self._at_time = time.time()
+        self._at_rt = new_rt or acc.get("refresh_token") or ""
         persist_rotation(acc, new_rt)
         return at
 

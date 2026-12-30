@@ -271,6 +271,8 @@ export interface OAuthStartPayload {
   realm: 'cn' | 'intl'
   name: string
   priority: number
+  /** 重新授权：只更新该账号；异 user_id 会被后端拒绝 */
+  target_account_id?: number | null
 }
 
 export interface OAuthStartResponse {

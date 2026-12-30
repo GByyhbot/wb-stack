@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Clock, Flame, Hourglass, Pin, Star } from 'lucide-vue-next'
+import { Clock, Flame, Hourglass, Pin, RefreshCw, Star } from 'lucide-vue-next'
 import type { Account } from '@/api'
 import { AVATAR_COLORS, availOf, fmtCredits } from '@/utils/format'
 
@@ -19,6 +19,7 @@ const emit = defineEmits<{
   validate: [id: number]
   toggleStatus: [account: Account]
   remove: [account: Account]
+  reauth: [account: Account]
 }>()
 
 const avail = computed(() => availOf(props.account))
@@ -62,6 +63,13 @@ const statusMeta = computed(() => {
     text: '停用',
     cls: 'bg-slate-400/12 text-[var(--text-muted)] border-[var(--border-subtle)]',
   }
+})
+
+// 已添加（面板纳管、非仅代理）且需要重新授权的账号：异常（令牌失效）或积分已过期
+const needsReauth = computed(() => {
+  const a = props.account
+  if (a.gateway_only || a.id == null) return false
+  return a.status === 'error' || Boolean(expireInfo.value?.expired)
 })
 
 const isBusy = (action: string) =>
@@ -167,6 +175,14 @@ const isBusy = (action: string) =>
     <!-- 操作栏 -->
     <div class="flex items-center justify-between gap-1.5 flex-wrap pt-2.5 border-t border-[var(--border-subtle)]">
       <div class="flex gap-1.5 flex-wrap">
+        <button
+          v-if="needsReauth"
+          type="button"
+          class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] border cursor-pointer transition-colors bg-amber-400/15 text-amber-300 border-amber-400/35 hover:bg-amber-400/25"
+          @click="emit('reauth', account)"
+        >
+          <RefreshCw class="w-3 h-3" />重新授权
+        </button>
         <button
           type="button"
           class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] border cursor-pointer transition-colors disabled:opacity-50"

@@ -950,6 +950,7 @@ class LoginStartIn(BaseModel):
     realm: str = "cn"            # cn=国内版 / intl=国际版
     name: str = ""               # 留空则用官方昵称 / 邮箱兜底
     priority: int = 100
+    target_account_id: int | None = None   # 重新授权：只更新该账号，禁止新建/覆盖他人
 
 
 def _write_gateway_account(name, rt, priority=100):
@@ -986,35 +987,63 @@ def _write_gateway_account(name, rt, priority=100):
 
 
 def _import_oauth_account(cred):
-    """授权成功后双写入库（幂等：同名账号更新令牌，不重复新增）。"""
+    """授权成功后双写入库（幂等：同名账号更新令牌，不重复新增）。
+
+    带 target_account_id 时为「重新授权」：只允许更新该账号（沿用原名称与优先级），
+    扫码账号的 user_id 与目标账号不一致时抛错停下，不改动任何数据。
+    """
     p = cred.get("profile") or {}
-    name = ((cred.get("name") or "").strip() or (p.get("nickname") or "").strip()
-            or (p.get("email") or "").strip()
-            or ("授权账号-" + cred["refresh_token"][:8]))
     rt = cred["refresh_token"]
     uid = p.get("uid") or p.get("email") or ""
     priority = int(cred.get("priority") or 100)
+    target_id = cred.get("target_account_id")
 
-    existing = next((a for a in db.list_accounts() if a["name"] == name), None)
-    if existing:
+    if target_id:
+        existing = db.get_account(int(target_id))
+        if not existing:
+            raise ValueError("目标账号不存在(id=%s)，已停止入库" % target_id)
+        old_uid = str(existing.get("user_id") or "").strip()
+        new_uid = str(uid or "").strip()
+        if new_uid and old_uid and new_uid != old_uid:
+            raise ValueError(
+                "扫码登录的账号(%s)与目标账号「%s」不是同一个(user_id 不一致)，已停止入库，"
+                "未改动任何数据；请确认扫的是该账号。" %
+                (new_uid[:8] + "…" if len(new_uid) > 8 else new_uid, existing["name"]))
+        name = existing["name"]
         db.update_account(existing["id"], token=rt,
-                          user_id=uid or existing["user_id"], status="active")
+                          user_id=new_uid or existing["user_id"], status="active")
         panel, pid = "updated", existing["id"]
     else:
-        pid = db.add_account(name, uid, rt, priority)
-        panel = "added"
+        name = ((cred.get("name") or "").strip() or (p.get("nickname") or "").strip()
+                or (p.get("email") or "").strip()
+                or ("授权账号-" + rt[:8]))
+        existing = next((a for a in db.list_accounts() if a["name"] == name), None)
+        if existing:
+            db.update_account(existing["id"], token=rt,
+                              user_id=uid or existing["user_id"], status="active")
+            panel, pid = "updated", existing["id"]
+        else:
+            pid = db.add_account(name, uid, rt, priority)
+            panel = "added"
     gw = _write_gateway_account(name, rt, priority)
     # 只记名称与动作，绝不把令牌写进日志
-    log.info("官方授权账号入库 name=%s realm=%s panel=%s gateway=%s",
-             name, cred.get("realm"), panel, gw)
+    log.info("官方授权账号入库 name=%s realm=%s panel=%s gateway=%s target=%s",
+             name, cred.get("realm"), panel, gw, target_id or "-")
     return {"name": name, "uid": uid, "realm": cred.get("realm"),
             "panel": panel, "panel_id": pid, "gateway": gw}
 
 
 @app.post("/api/login/start")
 def api_login_start(body: LoginStartIn):
+    name, priority, target = body.name, body.priority, body.target_account_id
+    if target:
+        acc = db.get_account(target)
+        if not acc:
+            raise HTTPException(404, "目标账号不存在")
+        name = acc["name"]               # 重新授权只更新目标账号，名称/置顶权重沿用
+        priority = acc.get("priority") or 100
     try:
-        return oauth_login.start(body.realm, body.name, body.priority)
+        return oauth_login.start(body.realm, name, priority, target_account_id=target)
     except (ValueError, RuntimeError) as e:
         raise HTTPException(400, str(e))
     except Exception as e:
